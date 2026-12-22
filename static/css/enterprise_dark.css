@@ -398,3 +398,236 @@ h1, h2, h3, h4, strong { color: var(--text-primary); }
   background: rgba(148, 163, 184, 0.1);
   color: var(--text-secondary);
 }
+
+/* ==========================================================================
+   V3 UPGRADE: MIDNIGHT OBSIDIAN & ELECTRIC SAPPHIRE + DARK GEO INTELLIGENCE MAP
+   Inspired by Flexport Atlas / Palantir Foundry / Linear / Vercel Geist
+   ========================================================================== */
+
+:root {
+  --bg-base: #060B14;
+  --bg-secondary: #0D1524;
+  --bg-surface: #121C2E;
+  --bg-elevated: #18243A;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.25);
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+  --accent: #3B82F6;
+  --accent-hover: #2563EB;
+  --signal-cyan: #22D3EE;
+  --success: #10B981;
+  --warning: #F59E0B;
+  --critical: #F43F5E;
+}
+
+/* Subtle architectural sapphire top-horizon depth on landing page */
+.landing {
+  background:
+    radial-gradient(ellipse 80% 50% at 68% 12%, rgba(59, 130, 246, 0.16), transparent 60%),
+    radial-gradient(ellipse 60% 45% at 15% 85%, rgba(6, 182, 212, 0.08), transparent 55%),
+    var(--bg-base) !important;
+}
+.landing-hero h1 .accent {
+  background: linear-gradient(92deg, #60A5FA 0%, #22D3EE 52%, #34D399 100%) !important;
+  -webkit-background-clip: text !important;
+  background-clip: text !important;
+  color: transparent !important;
+}
+.landing-hero-map-wrap {
+  height: 410px;
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: #060B14;
+  position: relative;
+}
+@media (max-width: 860px) {
+  .landing-hero-map-wrap { height: 310px; }
+}
+
+/* Crisp dark-mode Leaflet controls, popups & tooltips */
+.leaflet-container {
+  background: #060B14 !important;
+  font-family: var(--font) !important;
+}
+.leaflet-control-zoom a {
+  background: rgba(13, 21, 36, 0.92) !important;
+  color: #E2E8F0 !important;
+  border: 1px solid rgba(148, 163, 184, 0.22) !important;
+  backdrop-filter: blur(8px);
+}
+.leaflet-control-zoom a:hover {
+  background: rgba(59, 130, 246, 0.25) !important;
+  color: #FFFFFF !important;
+}
+.leaflet-control-attribution {
+  background: rgba(6, 11, 20, 0.72) !important;
+  color: #64748B !important;
+  font-size: 9.5px !important;
+}
+.leaflet-control-attribution a { color: #94A3B8 !important; }
+
+.lg-dark-popup .leaflet-popup-content-wrapper {
+  background: rgba(13, 21, 36, 0.96) !important;
+  border: 1px solid rgba(148, 163, 184, 0.28) !important;
+  color: #F8FAFC !important;
+  border-radius: 10px !important;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58) !important;
+  backdrop-filter: blur(14px);
+}
+.lg-dark-popup .leaflet-popup-tip {
+  background: rgba(13, 21, 36, 0.96) !important;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+.lg-dark-popup .leaflet-popup-close-button { color: #94A3B8 !important; }
+.lg-dark-popup .leaflet-popup-close-button:hover { color: #FFFFFF !important; }
+
+.lg-dark-tooltip {
+  background: rgba(13, 21, 36, 0.95) !important;
+  border: 1px solid rgba(56, 189, 248, 0.35) !important;
+  color: #F1F5F9 !important;
+  border-radius: 6px !important;
+  font-size: 11px !important;
+  padding: 5px 8px !important;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45) !important;
+}
+.lg-dark-tooltip::before { display: none !important; }
+
+.lg-popup { min-width: 230px; font-family: var(--font); }
+.lg-popup-kicker { font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+.lg-popup-title { font-size: 14px; font-weight: 700; color: #F8FAFC; margin: 3px 0 2px; }
+.lg-popup-meta { font-size: 11.5px; color: #94A3B8; line-height: 1.4; }
+.lg-popup-actions { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* Animated Geodesic Flow Arcs */
+.lg-flow-arc {
+  animation: lgArcFlow 1.6s linear infinite;
+}
+@keyframes lgArcFlow {
+  from { stroke-dashoffset: 26; }
+  to { stroke-dashoffset: 0; }
+}
+
+/* Custom Glowing Map Pins */
+.lg-pin {
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 10px;
+  color: #FFFFFF;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.lg-pin-company {
+  width: 24px; height: 24px;
+  border-radius: 6px;
+  background: #2563EB;
+  border: 2px solid #DBEAFE;
+  box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.25), 0 4px 12px rgba(0, 0, 0, 0.5);
+  transform: rotate(45deg);
+}
+.lg-pin-company span { transform: rotate(-45deg); display: block; font-size: 9.5px; }
+.lg-pin-active {
+  width: 14px; height: 14px;
+  background: #22D3EE;
+  border: 2px solid #060B14;
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.22);
+}
+.lg-pin-limited {
+  width: 14px; height: 14px;
+  background: #F59E0B;
+  border: 2px solid #060B14;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.28);
+}
+.lg-pin-inactive {
+  width: 12px; height: 12px;
+  background: #64748B;
+  border: 2px solid #060B14;
+}
+.lg-pin-disrupted {
+  width: 26px; height: 26px;
+  background: #F43F5E;
+  border: 2px solid #FFE4E6;
+  box-shadow: 0 0 0 5px rgba(244, 63, 94, 0.35), 0 0 18px rgba(244, 63, 94, 0.6);
+  animation: lgPinPulseRed 1.8s ease-out infinite;
+}
+@keyframes lgPinPulseRed {
+  0% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.65); }
+  100% { box-shadow: 0 0 0 16px rgba(244, 63, 94, 0); }
+}
+.lg-pin-alt {
+  width: 26px; height: 26px;
+  background: #10B981;
+  border: 2px solid #D1FAE5;
+  box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.3), 0 0 16px rgba(16, 185, 129, 0.45);
+  animation: lgPinPulseGreen 2.1s ease-out infinite;
+}
+@keyframes lgPinPulseGreen {
+  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6); }
+  100% { box-shadow: 0 0 0 14px rgba(16, 185, 129, 0); }
+}
+.lg-pin-cluster {
+  width: 34px; height: 34px;
+  border-radius: 999px;
+  background: rgba(13, 21, 36, 0.92);
+  border: 2px solid #22D3EE;
+  color: #FFFFFF;
+  font-weight: 800;
+  font-size: 12px;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 0 0 5px rgba(34, 211, 238, 0.2);
+}
+.lg-pin-cluster.disrupted { border-color: #F43F5E; box-shadow: 0 0 0 5px rgba(244, 63, 94, 0.25); }
+
+/* Floating Map HUD & Layer Switcher */
+.lg-map-hud {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  left: 52px;
+  z-index: 450;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  flex-wrap: wrap;
+}
+.lg-map-stats, .lg-map-layers {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(6, 11, 20, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 5px 11px;
+  border-radius: 8px;
+  font-size: 11px;
+  color: #CBD5E1;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.lg-map-layers { padding: 3px; gap: 2px; }
+.lg-map-layer-btn {
+  background: transparent;
+  border: none;
+  color: #94A3B8;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.lg-map-layer-btn:hover { color: #FFFFFF; background: rgba(148, 163, 184, 0.12); }
+.lg-map-layer-btn.active { background: #3B82F6; color: #FFFFFF; }
+@media (max-width: 600px) {
+  .lg-map-hud { left: 10px; right: 10px; top: 10px; }
+  .lg-map-stats { font-size: 10px; gap: 7px; padding: 4px 8px; }
+}

@@ -34,10 +34,10 @@ window.LG_CHARTS = (function () {
     return `
       <div style="display:flex;align-items:center;gap:22px;flex-wrap:wrap;justify-content:center;">
         <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
-          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#f1f5f9" stroke-width="20" />
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(148,163,184,0.14)" stroke-width="20" />
           ${arcs}
-          <text x="${cx}" y="${cy - 4}" text-anchor="middle" font-size="24" font-weight="800" fill="#0f172a">${esc(centerValue)}</text>
-          <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">${esc(centerLabel)}</text>
+          <text x="${cx}" y="${cy - 4}" text-anchor="middle" font-size="24" font-weight="800" fill="#F8FAFC">${esc(centerValue)}</text>
+          <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="11" font-weight="600" fill="#94A3B8">${esc(centerLabel)}</text>
         </svg>
         <div style="min-width:170px;flex:1;">${legend}</div>
       </div>
@@ -53,11 +53,11 @@ window.LG_CHARTS = (function () {
     return `
       <div style="text-align:center;">
         <svg width="200" height="122" viewBox="0 0 200 122">
-          <path d="M 26 104 A ${r} ${r} 0 0 1 174 104" fill="none" stroke="#e2e8f0" stroke-width="18" stroke-linecap="round"/>
+          <path d="M 26 104 A ${r} ${r} 0 0 1 174 104" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="18" stroke-linecap="round"/>
           <path d="M 26 104 A ${r} ${r} 0 0 1 174 104" fill="none" stroke="${color}" stroke-width="18" stroke-linecap="round"
             stroke-dasharray="${dash} ${halfCirc}" />
-          <text x="100" y="88" text-anchor="middle" font-size="30" font-weight="800" fill="#0f172a">${val.toFixed(1)}</text>
-          <text x="100" y="108" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">out of 100</text>
+          <text x="100" y="88" text-anchor="middle" font-size="30" font-weight="800" fill="#F8FAFC">${val.toFixed(1)}</text>
+          <text x="100" y="108" text-anchor="middle" font-size="11" font-weight="600" fill="#94A3B8">out of 100</text>
         </svg>
         <div style="font-weight:700;color:${color};font-size:14px;margin-top:-2px;">${esc(label)}</div>
         ${subtitle ? `<div class="text-xs text-muted" style="margin-top:3px;">${esc(subtitle)}</div>` : ''}
@@ -73,7 +73,7 @@ window.LG_CHARTS = (function () {
       return `
         <div>
           <div class="row-between text-sm" style="margin-bottom:4px;">
-            <span class="font-semibold" style="color:#1e293b;">${esc(it.label)}${it.sub ? ` <span class="text-muted text-xs" style="font-weight:400;">· ${esc(it.sub)}</span>` : ''}</span>
+            <span class="font-semibold" style="color:#E2E8F0;">${esc(it.label)}${it.sub ? ` <span class="text-muted text-xs" style="font-weight:400;">· ${esc(it.sub)}</span>` : ''}</span>
             <span class="font-bold" style="color:${color};">${esc(it.display ?? it.value)}</span>
           </div>
           <div class="progress-bar">

@@ -80,68 +80,20 @@ window.LG_VIEWS = (function () {
 
           <div class="hero-visual">
             <div class="hero-visual-header">
-              <span>${LG_ICONS('activity', 14)} LIVE RESILIENCE GRAPH PREVIEW</span>
-              <span class="badge badge-red">Simulated Disruption → Recovery</span>
+              <span>${LG_ICONS('map', 14)} LIVE GLOBAL SUPPLY-CHAIN INTELLIGENCE MAP</span>
+              <span class="badge badge-blue">Real Coordinates · Sample Data</span>
             </div>
-            <svg class="hero-svg" viewBox="0 0 480 340">
-              <defs>
-                <radialGradient id="gBlue" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.35"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/></radialGradient>
-                <radialGradient id="gRed" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ef4444" stop-opacity="0.45"/><stop offset="100%" stop-color="#ef4444" stop-opacity="0"/></radialGradient>
-              </defs>
-              <circle cx="95" cy="170" r="78" fill="url(#gBlue)" />
-              <circle cx="245" cy="88" r="68" fill="url(#gRed)" />
-
-              <!-- Healthy lines -->
-              <path d="M 95 170 Q 170 210 245 250" fill="none" stroke="#38bdf8" stroke-width="2" opacity="0.65"/>
-              <path d="M 95 170 Q 185 180 245 170" fill="none" stroke="#38bdf8" stroke-width="2" opacity="0.45"/>
-              <!-- Disrupted link -->
-              <path d="M 95 170 Q 165 110 245 88" fill="none" stroke="#ef4444" stroke-width="2.8" stroke-dasharray="7 5" class="hero-dash"/>
-              <text x="155" y="108" fill="#fca5a5" font-size="10.5" font-weight="700">DISRUPTED</text>
-              <!-- Recovery pathway -->
-              <path d="M 95 170 Q 245 25 390 120" fill="none" stroke="#34d399" stroke-width="3" stroke-dasharray="8 5" class="hero-dash"/>
-              <text x="275" y="42" fill="#6ee7b7" font-size="10.5" font-weight="700">RECOVERY · 93% MATCH · 14 KM</text>
-              <path d="M 245 170 Q 320 190 390 225" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-dasharray="5 5" opacity="0.6"/>
-
-              <!-- Nodes -->
-              <g>
-                <rect x="65" y="140" width="60" height="60" rx="14" fill="#1e3a8a" stroke="#60a5fa" stroke-width="2.5"/>
-                <text x="95" y="168" text-anchor="middle" fill="#fff" font-size="10" font-weight="800">APEX</text>
-                <text x="95" y="182" text-anchor="middle" fill="#93c5fd" font-size="8.5" font-weight="600">MOTORS</text>
-                <text x="95" y="218" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="600">Manufacturer</text>
-              </g>
-              <g>
-                <circle cx="245" cy="88" r="28" fill="none" stroke="#ef4444" stroke-width="2" class="pulse-ring"/>
-                <circle cx="245" cy="88" r="27" fill="#dc2626" stroke="#fecaca" stroke-width="2.5"/>
-                <text x="245" y="86" text-anchor="middle" fill="#fff" font-size="12" font-weight="800">!</text>
-                <text x="245" y="100" text-anchor="middle" fill="#fee2e2" font-size="8" font-weight="700">FAILED</text>
-                <text x="245" y="130" text-anchor="middle" fill="#fca5a5" font-size="10" font-weight="600">Helios Alloy (Primary)</text>
-              </g>
-              <g>
-                <circle cx="245" cy="175" r="21" fill="#0f766e" stroke="#5eead4" stroke-width="2"/>
-                <text x="245" y="179" text-anchor="middle" fill="#fff" font-size="9" font-weight="700">WIRE</text>
-                <text x="245" y="209" text-anchor="middle" fill="#cbd5e1" font-size="9.5">Indus Conductors</text>
-              </g>
-              <g>
-                <circle cx="245" cy="255" r="21" fill="#0f766e" stroke="#5eead4" stroke-width="2"/>
-                <text x="245" y="259" text-anchor="middle" fill="#fff" font-size="9" font-weight="700">SiC</text>
-                <text x="245" y="289" text-anchor="middle" fill="#cbd5e1" font-size="9.5">VoltCore Semi</text>
-              </g>
-              <g>
-                <circle cx="390" cy="120" r="30" fill="none" stroke="#34d399" stroke-width="2" class="pulse-ring"/>
-                <circle cx="390" cy="120" r="29" fill="#059669" stroke="#a7f3d0" stroke-width="3"/>
-                <text x="390" y="118" text-anchor="middle" fill="#fff" font-size="9.5" font-weight="800">ALT #1</text>
-                <text x="390" y="131" text-anchor="middle" fill="#d1fae5" font-size="8" font-weight="700">READY</text>
-                <text x="390" y="165" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">Bharat ElectroSteel</text>
-              </g>
-              <g>
-                <circle cx="390" cy="225" r="22" fill="#2563eb" stroke="#bfdbfe" stroke-width="2"/>
-                <text x="390" y="229" text-anchor="middle" fill="#fff" font-size="9" font-weight="700">ALT #2</text>
-                <text x="390" y="261" text-anchor="middle" fill="#93c5fd" font-size="9.5">Kaveri Metals</text>
-              </g>
-            </svg>
-            <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px solid rgba(148,163,184,0.16);font-size:11.5px;color:#cbd5e1;">
-              <span>EV-Grade Silicon Electrical Steel · 120 tons/mo at risk</span>
-              <button class="btn btn-success btn-sm" onclick="window.LG_APP.openAuthModal('login', 'company')">Sign In to Simulate</button>
+            <div id="hero-live-map" class="landing-hero-map-wrap">
+              <div style="display:flex;align-items:center;justify-content:center;height:100%;color:#94A3B8;font-size:12.5px;">Loading live global corridors…</div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding-top:10px;border-top:1px solid rgba(148,163,184,0.16);font-size:11.5px;color:#cbd5e1;">
+              <div class="row" style="gap:12px;font-size:11px;">
+                <span class="legend-item"><span class="legend-swatch" style="background:#3B82F6;border-radius:2px;transform:rotate(45deg);"></span>Organizations</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:#22D3EE;"></span>Suppliers</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:#10B981;"></span>Recovery Arc</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:#F43F5E;"></span>Disrupted</span>
+              </div>
+              <button class="btn btn-success btn-sm" onclick="window.LG_APP.openAuthModal('login', 'company')">Sign In to Explore</button>
             </div>
           </div>
         </section>

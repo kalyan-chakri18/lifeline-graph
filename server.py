@@ -348,6 +348,40 @@ class LifelineHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "ok", "service": "LIFELINE GRAPH API", "version": "1.0.0", "sample_data_mode": True})
             return
 
+        # Public read-only synthetic demo map preview (no private user/email/enquiry data exposed)
+        if path == "/api/public/network-preview" and method == "GET":
+            comps = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, name, industry, location, country, latitude, longitude FROM companies WHERE is_demo = 1"
+                ).fetchall()
+            ]
+            sups = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, name, material_category, location, country, latitude, longitude, operational_status FROM suppliers WHERE is_demo = 1"
+                ).fetchall()
+            ]
+            demo_cids = {c["id"] for c in comps}
+            demo_sids = {s["id"] for s in sups}
+            links = [
+                dict(r) for r in conn.execute(
+                    "SELECT company_id, supplier_id, material_name, status, dependency_pct FROM relationships"
+                ).fetchall()
+                if r["company_id"] in demo_cids and r["supplier_id"] in demo_sids
+            ]
+            self._send_json({
+                "counts": {
+                    "companies": len(comps),
+                    "suppliers": len(sups),
+                    "connections": len(links),
+                    "countries": len({x["country"] for x in comps + sups if x.get("country")}),
+                },
+                "companies": comps,
+                "suppliers": sups,
+                "links": links,
+                "sample_data_only": True,
+            })
+            return
+
         # ---------------- AUTH ----------------
         if path == "/api/auth/login" and method == "POST":
             body = self._read_json()

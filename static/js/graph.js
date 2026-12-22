@@ -76,15 +76,15 @@ window.LG_GRAPH = (function () {
         const isSelRec = e.status === 'selected_recovery';
         const mx = (s.x + t.x) / 2;
         const my = (s.y + t.y) / 2 + (isAlt ? -38 : 0);
-        const stroke = isDis ? '#ef4444' : isSelRec ? '#059669' : isAlt ? '#2563eb' : e.kind === 'backup' ? '#0ea5e9' : '#64748b';
-        const sw = isDis || isSelRec ? 3.2 : isAlt ? 2.4 : 1.7;
-        const dash = isDis || isAlt ? 'stroke-dasharray="7 5"' : '';
+        const stroke = isDis ? '#F43F5E' : isSelRec ? '#10B981' : isAlt ? '#3B82F6' : e.kind === 'inferred' ? '#F59E0B' : e.kind === 'confirmed' ? '#22D3EE' : e.kind === 'backup' ? '#38BDF8' : '#475569';
+        const sw = isDis || isSelRec ? 3.0 : isAlt ? 2.2 : e.kind === 'inferred' ? 1.8 : 1.45;
+        const dash = isDis || isAlt || e.kind === 'inferred' ? 'stroke-dasharray="7 5"' : '';
         const anim = isDis || isSelRec || isAlt ? 'class="hero-dash"' : '';
-        const dimmed = selectedId && e.source !== selectedId && e.target !== selectedId ? '0.18' : '0.88';
+        const dimmed = selectedId && e.source !== selectedId && e.target !== selectedId ? '0.14' : '0.88';
         return `<g opacity="${dimmed}">
           <path d="M ${s.x} ${s.y} Q ${mx} ${my} ${t.x} ${t.y}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${dash} ${anim}/>
           ${(isDis || isAlt || isSelRec || (selectedId && (e.source === selectedId || e.target === selectedId)))
-            ? `<text x="${mx}" y="${my - 4}" text-anchor="middle" font-size="10.2" font-weight="700" fill="${stroke}" style="paint-order:stroke;stroke:#fff;stroke-width:3px;">${esc(e.label)}</text>` : ''}
+            ? `<text x="${mx}" y="${my - 5}" text-anchor="middle" font-size="10.2" font-weight="700" fill="${stroke}" style="paint-order:stroke;stroke:#060B14;stroke-width:3.5px;">${esc(e.label)}</text>` : ''}
         </g>`;
       }).join('');
 
@@ -103,13 +103,13 @@ window.LG_GRAPH = (function () {
         let textSvg = '';
         if (n.type === 'company') {
           textSvg = `
-            <text x="${n.x - 26}" y="${n.y - 2}" text-anchor="end" font-size="11.2" font-weight="700" fill="#0f172a" style="paint-order:stroke;stroke:#f8fafc;stroke-width:3px;">${esc(label)}</text>
-            ${n.location ? `<text x="${n.x - 26}" y="${n.y + 12}" text-anchor="end" font-size="9.5" fill="#64748b">${esc(n.location.split(',')[0])}</text>` : ''}
+            <text x="${n.x - 26}" y="${n.y - 2}" text-anchor="end" font-size="11.2" font-weight="700" fill="#F1F5F9" style="paint-order:stroke;stroke:#060B14;stroke-width:3.5px;">${esc(label)}</text>
+            ${n.location ? `<text x="${n.x - 26}" y="${n.y + 12}" text-anchor="end" font-size="9.5" fill="#94A3B8">${esc(n.location.split(',')[0])}</text>` : ''}
           `;
         } else {
           textSvg = `
-            <text x="${n.x + r + 9}" y="${n.y - 1}" text-anchor="start" font-size="11" font-weight="700" fill="#0f172a" style="paint-order:stroke;stroke:#f8fafc;stroke-width:3px;">${esc(label)}</text>
-            ${n.location ? `<text x="${n.x + r + 9}" y="${n.y + 12}" text-anchor="start" font-size="9.3" fill="#64748b">${esc(n.location.split(',')[0])}</text>` : ''}
+            <text x="${n.x + r + 9}" y="${n.y - 1}" text-anchor="start" font-size="11" font-weight="700" fill="#E2E8F0" style="paint-order:stroke;stroke:#060B14;stroke-width:3.5px;">${esc(label)}</text>
+            ${n.location ? `<text x="${n.x + r + 9}" y="${n.y + 12}" text-anchor="start" font-size="9.3" fill="#94A3B8">${esc(n.location.split(',')[0])}</text>` : ''}
           `;
         }
         return `<g data-node-id="${esc(n.id)}" style="cursor:pointer;">
@@ -127,9 +127,9 @@ window.LG_GRAPH = (function () {
         </div>
         <svg class="graph-svg" id="${containerId}-svg" viewBox="0 0 ${W} ${H}">
           <g id="${containerId}-vp" transform="translate(${view.x},${view.y}) scale(${view.k})">
-            <text x="${compX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#64748b" letter-spacing="1.2">MANUFACTURING COMPANIES</text>
-            <text x="${supX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#64748b" letter-spacing="1.2">SUPPLIERS</text>
-            ${alts.length ? `<text x="${altX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#2563eb" letter-spacing="1.2">RECOVERY ALTERNATIVES</text>` : ''}
+            <text x="${compX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#94A3B8" letter-spacing="1.2">MANUFACTURING ORGANIZATIONS</text>
+            <text x="${supX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#94A3B8" letter-spacing="1.2">SUPPLIERS &amp; SUB-TIERS</text>
+            ${alts.length ? `<text x="${altX}" y="48" text-anchor="middle" font-size="10.5" font-weight="800" fill="#22D3EE" letter-spacing="1.2">RECOVERY ALTERNATIVES</text>` : ''}
             ${edgeSvg}
             ${nodeSvg}
           </g>
