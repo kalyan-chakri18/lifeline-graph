@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: lifeline-graph
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: ALLOW_DEMO_LOGIN
+        value: "false"
+      - key: LIFELINE_DB_PATH
+        value: /data/lifeline_graph.db
+      - key: ADMIN_EMAIL
+        value: admin@lifelinegraph.demo
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: APEX_PASSWORD
+        generateValue: true
+      - key: MERIDIAN_PASSWORD
+        generateValue: true
+      - key: BHARAT_PASSWORD
+        generateValue: true
+      - key: HELIOS_PASSWORD
+        generateValue: true
+    # Note: To persist SQLite data across redeploys, change plan to "starter"
+    # and uncomment the disk section below (Render disks require a paid plan).
+    # disk:
+    #   name: lifeline-data
+    #   mountPath: /data
+    #   sizeGB: 1

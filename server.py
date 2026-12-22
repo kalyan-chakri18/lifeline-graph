@@ -1,0 +1,1901 @@
+"""
+LIFELINE GRAPH — Zero-Dependency Full-Stack HTTP Server & REST API
+Runs on Python 3.10+ standard library (ThreadingHTTPServer + sqlite3).
+
+Usage:
+    python server.py [port]
+Default port: 8080
+"""
+
+import csv
+import io
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import traceback
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+from ai_analyst import answer_chatbot_message, build_ai_analyst_report
+from database import (
+    get_conn,
+    hash_password,
+    init_db,
+    utc_now,
+    verify_password,
+)
+from seed_expansion import seed_expansion
+from engine import (
+    MATCH_WEIGHTS,
+    compute_supplier_criticality,
+    compute_vulnerability_report,
+    detect_duplicates,
+    find_alternative_suppliers,
+    haversine_km,
+    hydrate_company,
+    hydrate_supplier,
+)
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+PORT = int(os.environ.get("PORT") or (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8080))
+HOST = os.environ.get("HOST", "0.0.0.0")
+ALLOW_DEMO_LOGIN = os.environ.get("ALLOW_DEMO_LOGIN", "false").lower() in ("1", "true", "yes")
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGINS", "*")
+
+# Simple in-memory login brute-force protection: (ip, email) -> (count, unlock_ts)
+import time as _time
+_LOGIN_FAILS: Dict[str, Any] = {}
+_MAX_LOGIN_FAILS = 5
+_LOCKOUT_SECONDS = 60
+
+
+def _check_rate_limit(ip: str, email: str) -> Optional[int]:
+    key = f"{ip}:{email}"
+    rec = _LOGIN_FAILS.get(key)
+    if not rec:
+        return None
+    count, unlock_ts = rec
+    now = _time.time()
+    if unlock_ts and now < unlock_ts:
+        return max(1, int(unlock_ts - now))
+    if unlock_ts and now >= unlock_ts:
+        _LOGIN_FAILS.pop(key, None)
+    return None
+
+
+def _record_login_fail(ip: str, email: str):
+    key = f"{ip}:{email}"
+    count, _ = _LOGIN_FAILS.get(key, (0, 0))
+    count += 1
+    unlock_ts = _time.time() + _LOCKOUT_SECONDS if count >= _MAX_LOGIN_FAILS else 0
+    _LOGIN_FAILS[key] = (count, unlock_ts)
+
+
+def _clear_login_fails(ip: str, email: str):
+    _LOGIN_FAILS.pop(f"{ip}:{email}", None)
+
+
+def log_audit(conn, user: Optional[Dict[str, Any]], action: str, entity_type: str, entity_id: str, details: str):
+    actor_id = user["id"] if user else "ANON"
+    actor_name = user["full_name"] if user else "Public Visitor"
+    actor_role = user["role"] if user else "public"
+    conn.execute(
+        "INSERT INTO audit_logs (actor_id, actor_name, actor_role, action, entity_type, entity_id, details, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (actor_id, actor_name, actor_role, action, entity_type, entity_id, details, utc_now()),
+    )
+
+
+def gen_id(prefix: str) -> str:
+    return f"{prefix}-{secrets.token_hex(3).upper()}"
+
+
+def parse_bool(val: Optional[str]) -> bool:
+    return str(val or "").lower() in ("1", "true", "yes")
+
+
+class LifelineHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, format, *args):
+        # Clean concise log
+        sys.stdout.write(f"[LIFELINE] {self.address_string()} - {format % args}\n")
+
+    # ------------------------------------------------------------------
+    # Response helpers
+    # ------------------------------------------------------------------
+    def _send_json(self, data: Any, status: int = 200):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = 200, filename: Optional[str] = None):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+    def _get_auth_user(self, conn) -> Optional[Dict[str, Any]]:
+        auth = self.headers.get("Authorization") or ""
+        token = None
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            return None
+        row = conn.execute(
+            """SELECT u.id, u.email, u.full_name, u.role, u.entity_id, u.is_demo, s.expires_at
+               FROM sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token = ?""",
+            (token,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["expires_at"] < utc_now():
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            return None
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "full_name": row["full_name"],
+            "role": row["role"],
+            "entity_id": row["entity_id"],
+            "is_demo": bool(row["is_demo"]),
+        }
+
+    def _require_auth(self, conn, roles: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        user = self._get_auth_user(conn)
+        if not user:
+            self._send_json({"error": "Authentication required. Please sign in."}, 401)
+            return None
+        if roles and user["role"] not in roles:
+            self._send_json({"error": f"Forbidden: requires role {', '.join(roles)}."}, 403)
+            return None
+        return user
+
+    def _create_session(self, conn, user_id: str) -> str:
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)",
+            (token, user_id, utc_now(), expires),
+        )
+        return token
+
+    # ------------------------------------------------------------------
+    # Static File Serving
+    # ------------------------------------------------------------------
+    def _serve_static(self, path: str):
+        clean_path = unquote(path).split("?")[0]
+        if clean_path in ("/", ""):
+            rel = "index.html"
+        else:
+            rel = clean_path.lstrip("/")
+        target = os.path.normpath(os.path.join(STATIC_DIR, rel))
+        if not target.startswith(os.path.normpath(STATIC_DIR)):
+            self._send_json({"error": "Forbidden"}, 403)
+            return
+        if not os.path.isfile(target):
+            # SPA fallback
+            target = os.path.join(STATIC_DIR, "index.html")
+            if not os.path.isfile(target):
+                self._send_json({"error": "Static assets not found"}, 404)
+                return
+        ctype, _ = mimetypes.guess_type(target)
+        if target.endswith(".js"):
+            ctype = "application/javascript; charset=utf-8"
+        elif target.endswith(".css"):
+            ctype = "text/css; charset=utf-8"
+        elif target.endswith(".html"):
+            ctype = "text/html; charset=utf-8"
+        elif target.endswith(".svg"):
+            ctype = "image/svg+xml"
+        with open(target, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ------------------------------------------------------------------
+    # HTTP Methods Router
+    # ------------------------------------------------------------------
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.end_headers()
+
+    def do_GET(self):
+        try:
+            self._dispatch("GET")
+        except Exception as e:
+            traceback.print_exc()
+            self._send_json({"error": str(e)}, 500)
+
+    def do_POST(self):
+        try:
+            self._dispatch("POST")
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body"}, 400)
+        except Exception as e:
+            traceback.print_exc()
+            self._send_json({"error": str(e)}, 500)
+
+    def do_PUT(self):
+        try:
+            self._dispatch("PUT")
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body"}, 400)
+        except Exception as e:
+            traceback.print_exc()
+            self._send_json({"error": str(e)}, 500)
+
+    def do_PATCH(self):
+        try:
+            self._dispatch("PATCH")
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body"}, 400)
+        except Exception as e:
+            traceback.print_exc()
+            self._send_json({"error": str(e)}, 500)
+
+    def do_DELETE(self):
+        try:
+            self._dispatch("DELETE")
+        except Exception as e:
+            traceback.print_exc()
+            self._send_json({"error": str(e)}, 500)
+
+    def _dispatch(self, method: str):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+
+        if not path.startswith("/api/"):
+            self._serve_static(path)
+            return
+
+        conn = get_conn()
+        try:
+            self._route_api(conn, method, path, qs)
+        except (ValueError, TypeError, KeyError) as e:
+            conn.rollback()
+            self._send_json({"error": f"Invalid input: {e}"}, 400)
+        finally:
+            conn.close()
+
+    def _q(self, qs: dict, key: str, default: Optional[str] = None) -> Optional[str]:
+        vals = qs.get(key)
+        return vals[0] if vals else default
+
+    def _load_all(self, conn):
+        companies = [hydrate_company(r) for r in conn.execute("SELECT * FROM companies ORDER BY name").fetchall()]
+        suppliers = [hydrate_supplier(r) for r in conn.execute("SELECT * FROM suppliers ORDER BY name").fetchall()]
+        relationships = [dict(r) for r in conn.execute("SELECT * FROM relationships ORDER BY created_at DESC").fetchall()]
+        disruptions = []
+        for r in conn.execute("SELECT * FROM disruptions ORDER BY created_at DESC").fetchall():
+            d = dict(r)
+            try:
+                d["affected_materials"] = json.loads(d["affected_materials"] or "[]")
+            except Exception:
+                d["affected_materials"] = []
+            disruptions.append(d)
+        enquiries = [dict(r) for r in conn.execute("SELECT * FROM enquiries ORDER BY created_at DESC").fetchall()]
+        return companies, suppliers, relationships, disruptions, enquiries
+
+    def _enrich_disruption(self, d, companies_by_id, suppliers_by_id, relationships, all_suppliers):
+        comp = companies_by_id.get(d["company_id"])
+        sup = suppliers_by_id.get(d["supplier_id"])
+        res = dict(d)
+        res["company_name"] = comp["name"] if comp else d["company_id"]
+        res["company_location"] = comp["location"] if comp else None
+        res["supplier_name"] = sup["name"] if sup else d["supplier_id"]
+        res["supplier_location"] = sup["location"] if sup else None
+        res["supplier_status"] = sup["operational_status"] if sup else "unknown"
+        if d.get("selected_alternative_id"):
+            alt = suppliers_by_id.get(d["selected_alternative_id"])
+            res["selected_alternative_name"] = alt["name"] if alt else d["selected_alternative_id"]
+        else:
+            res["selected_alternative_name"] = None
+        if sup:
+            crit = compute_supplier_criticality(sup, relationships, all_suppliers, companies_by_id)
+            res["criticality_level"] = crit["level"]
+            res["criticality_score"] = crit["criticality_score"]
+            res["dependent_companies_count"] = crit["dependent_companies_count"]
+        return res
+
+    # ------------------------------------------------------------------
+    # API Routes
+    # ------------------------------------------------------------------
+    def _route_api(self, conn, method: str, path: str, qs: dict):
+        # Health
+        if path == "/api/health" and method == "GET":
+            self._send_json({"status": "ok", "service": "LIFELINE GRAPH API", "version": "1.0.0", "sample_data_mode": True})
+            return
+
+        # ---------------- AUTH ----------------
+        if path == "/api/auth/login" and method == "POST":
+            body = self._read_json()
+            email = (body.get("email") or "").strip().lower()
+            password = body.get("password") or ""
+            expected_role = (body.get("expected_role") or "").strip().lower()
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+
+            if not email or not password:
+                self._send_json({"error": "Email and password are required."}, 400)
+                return
+            wait_s = _check_rate_limit(client_ip, email)
+            if wait_s:
+                self._send_json({"error": f"Too many failed sign-in attempts. Please wait {wait_s} seconds and try again."}, 429)
+                return
+
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            if not row or not verify_password(password, row["password_hash"]):
+                _record_login_fail(client_ip, email)
+                self._send_json({"error": "Invalid email or password."}, 401)
+                return
+            if expected_role and row["role"] != expected_role:
+                self._send_json({"error": f"This account is registered as '{row['role']}', not '{expected_role}'. Please sign in through the {row['role'].title()} Portal."}, 403)
+                return
+
+            _clear_login_fails(client_ip, email)
+            token = self._create_session(conn, row["id"])
+            user = {
+                "id": row["id"], "email": row["email"], "full_name": row["full_name"],
+                "role": row["role"], "entity_id": row["entity_id"], "is_demo": bool(row["is_demo"]),
+            }
+            log_audit(conn, user, "LOGIN", "user", row["id"], f"Authenticated sign-in as {row['role']}.")
+            conn.commit()
+            self._send_json({"token": token, "user": user})
+            return
+
+        if path == "/api/auth/demo-login" and method == "POST":
+            if not ALLOW_DEMO_LOGIN:
+                self._send_json(
+                    {"error": "Passwordless demo login is disabled for security. Please sign in with your email and password."},
+                    403,
+                )
+                return
+            body = self._read_json()
+            role = (body.get("role") or "company").lower()
+            role_email = {
+                "admin": os.environ.get("ADMIN_EMAIL", "admin@lifelinegraph.demo"),
+                "company": "apex@lifelinegraph.demo",
+                "supplier": "bharat@lifelinegraph.demo",
+            }.get(role)
+            if not role_email:
+                self._send_json({"error": "Invalid demo role"}, 400)
+                return
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (role_email.lower(),)).fetchone()
+            if not row:
+                self._send_json({"error": "Demo account missing"}, 404)
+                return
+            token = self._create_session(conn, row["id"])
+            user = {
+                "id": row["id"], "email": row["email"], "full_name": row["full_name"],
+                "role": row["role"], "entity_id": row["entity_id"], "is_demo": True,
+            }
+            log_audit(conn, user, "DEMO_LOGIN", "user", row["id"], f"Demo quick-access session started as {role}.")
+            conn.commit()
+            self._send_json({"token": token, "user": user})
+            return
+
+        if path == "/api/auth/change-password" and method == "POST":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            body = self._read_json()
+            current_pw = body.get("current_password") or ""
+            new_pw = body.get("new_password") or ""
+            if len(new_pw) < 8:
+                self._send_json({"error": "New password must be at least 8 characters long."}, 400)
+                return
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+            if not row or not verify_password(current_pw, row["password_hash"]):
+                self._send_json({"error": "Current password is incorrect."}, 401)
+                return
+            auth_hdr = self.headers.get("Authorization") or ""
+            curr_token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pw), user["id"]))
+            # Revoke all OTHER active sessions for this account
+            conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (user["id"], curr_token))
+            log_audit(conn, user, "CHANGE_PASSWORD", "user", user["id"], "User rotated their account password; other sessions revoked.")
+            conn.commit()
+            self._send_json({"ok": True, "message": "Password updated and other active sessions revoked."})
+            return
+
+        if path == "/api/auth/register" and method == "POST":
+            body = self._read_json()
+            email = (body.get("email") or "").strip().lower()
+            password = body.get("password") or ""
+            full_name = (body.get("full_name") or "").strip()
+            role = (body.get("role") or "company").lower()
+            if role not in ("company", "supplier"):
+                self._send_json({"error": "Public registration is allowed for company or supplier roles only."}, 400)
+                return
+            if not email or "@" not in email or not password or len(password) < 8 or not full_name:
+                self._send_json({"error": "Full name, valid email, and password (min 8 characters) are required."}, 400)
+                return
+            if conn.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email,)).fetchone():
+                self._send_json({"error": "An account with this email already exists."}, 409)
+                return
+
+            entity_id = None
+            now = utc_now()
+            if role == "company":
+                entity_id = gen_id("COMP")
+                code = body.get("code") or f"CMP-{secrets.token_hex(2).upper()}"
+                mats = body.get("required_materials") or []
+                if isinstance(mats, str):
+                    mats = [m.strip() for m in mats.split(",") if m.strip()]
+                conn.execute(
+                    """INSERT INTO companies (
+                        id, company_code, name, industry, description, location, country, latitude, longitude,
+                        required_materials, required_components, monthly_requirements, production_dependency,
+                        contact_name, contact_email, contact_phone, verification_status, is_demo, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        entity_id, code, body.get("org_name") or full_name, body.get("industry") or "Manufacturing",
+                        body.get("description") or "Newly registered company (pending verification).",
+                        body.get("location") or "Pune, India", body.get("country") or "India",
+                        float(body.get("latitude") or 18.5204), float(body.get("longitude") or 73.8567),
+                        json.dumps(mats), json.dumps(body.get("required_components") or []),
+                        json.dumps(body.get("monthly_requirements") or {}),
+                        body.get("production_dependency") or "Not specified yet",
+                        full_name, email, body.get("phone") or "", "pending", 0, now, now,
+                    ),
+                )
+            else:
+                entity_id = gen_id("SUP")
+                code = body.get("code") or f"SUP-{secrets.token_hex(2).upper()}"
+                prods = body.get("products") or []
+                if isinstance(prods, str):
+                    prods = [p.strip() for p in prods.split(",") if p.strip()]
+                certs = body.get("certifications") or []
+                if isinstance(certs, str):
+                    certs = [c.strip() for c in certs.split(",") if c.strip()]
+                conn.execute(
+                    """INSERT INTO suppliers (
+                        id, supplier_code, name, industry, description, products, material_category, specifications,
+                        production_capacity, monthly_supply_capacity, available_inventory, capacity_unit,
+                        location, country, latitude, longitude, delivery_radius_km, certifications,
+                        lead_time_days, reliability_score, contact_name, contact_email, contact_phone,
+                        operational_status, verification_status, is_demo, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        entity_id, code, body.get("org_name") or full_name, body.get("industry") or "Manufacturing Supply",
+                        body.get("description") or "Newly registered supplier (pending verification).",
+                        json.dumps(prods), body.get("material_category") or "General Components",
+                        json.dumps(body.get("specifications") or {}),
+                        float(body["production_capacity"]) if body.get("production_capacity") not in (None, "") else None,
+                        float(body["monthly_supply_capacity"]) if body.get("monthly_supply_capacity") not in (None, "") else None,
+                        float(body["available_inventory"]) if body.get("available_inventory") not in (None, "") else None,
+                        body.get("capacity_unit") or "units/mo",
+                        body.get("location") or "Mumbai, India", body.get("country") or "India",
+                        float(body.get("latitude") or 19.0760), float(body.get("longitude") or 72.8777),
+                        float(body["delivery_radius_km"]) if body.get("delivery_radius_km") not in (None, "") else 1500.0,
+                        json.dumps(certs),
+                        int(body["lead_time_days"]) if body.get("lead_time_days") not in (None, "") else None,
+                        None,  # Never invent reliability score for new supplier!
+                        full_name, email, body.get("phone") or "", "active", "pending", 0, now, now,
+                    ),
+                )
+
+            uid = gen_id("USR")
+            conn.execute(
+                "INSERT INTO users (id, email, password_hash, full_name, role, entity_id, is_demo, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (uid, email, hash_password(password), full_name, role, entity_id, 0, now),
+            )
+            token = self._create_session(conn, uid)
+            user = {"id": uid, "email": email, "full_name": full_name, "role": role, "entity_id": entity_id, "is_demo": False}
+            log_audit(conn, user, "REGISTER", role, entity_id, f"Registered new {role}: {body.get('org_name') or full_name} (pending verification).")
+            conn.commit()
+            self._send_json({"token": token, "user": user, "entity_id": entity_id}, 201)
+            return
+
+        if path == "/api/auth/me" and method == "GET":
+            user = self._get_auth_user(conn)
+            if not user:
+                self._send_json({"user": None})
+                return
+            self._send_json({"user": user})
+            return
+
+        if path == "/api/auth/logout" and method == "POST":
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                conn.execute("DELETE FROM sessions WHERE token = ?", (auth[7:].strip(),))
+                conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        # ---------------- OVERVIEW / DASHBOARD STATS ----------------
+        if path == "/api/overview" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+            companies_by_id = {c["id"]: c for c in companies}
+            suppliers_by_id = {s["id"]: s for s in suppliers}
+            crit_list = [compute_supplier_criticality(s, relationships, suppliers, companies_by_id) for s in suppliers]
+            critical_suppliers = [c for c in crit_list if c["tier"] in ("very_high", "high")]
+            scoped_cid = user["entity_id"] if user["role"] == "company" else None
+            vuln = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=scoped_cid)
+            dupes = detect_duplicates(suppliers) if user["role"] == "admin" else []
+            recent_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 12").fetchall()] if user["role"] == "admin" else []
+            pending_c = sum(1 for c in companies if c["verification_status"] == "pending")
+            pending_s = sum(1 for s in suppliers if s["verification_status"] == "pending")
+            open_disruptions = [
+                self._enrich_disruption(d, companies_by_id, suppliers_by_id, relationships, suppliers)
+                for d in disruptions
+                if d["status"] != "resolved" and (user["role"] == "admin" or (user["role"] == "company" and d["company_id"] == user["entity_id"]) or (user["role"] == "supplier" and d["supplier_id"] == user["entity_id"]))
+            ]
+            scoped_enqs = [
+                e for e in enquiries
+                if e["status"] in ("pending", "reviewed", "quoted") and (
+                    user["role"] == "admin"
+                    or (user["role"] == "company" and e["company_id"] == user["entity_id"])
+                    or (user["role"] == "supplier" and e["supplier_id"] == user["entity_id"])
+                )
+            ]
+
+            self._send_json({
+                "stats": {
+                    "total_companies": len(companies),
+                    "total_suppliers": len(suppliers),
+                    "active_suppliers": sum(1 for s in suppliers if s["operational_status"] == "active"),
+                    "limited_suppliers": sum(1 for s in suppliers if s["operational_status"] == "limited"),
+                    "inactive_suppliers": sum(1 for s in suppliers if s["operational_status"] == "inactive"),
+                    "disrupted_suppliers": sum(1 for s in suppliers if s["operational_status"] == "disrupted"),
+                    "verified_suppliers": sum(1 for s in suppliers if s["verification_status"] == "verified"),
+                    "critical_suppliers": len(critical_suppliers),
+                    "high_risk_suppliers": sum(1 for s in suppliers if s["operational_status"] in ("disrupted", "inactive", "limited")),
+                    "pending_verifications": pending_c + pending_s,
+                    "pending_companies": pending_c,
+                    "pending_suppliers": pending_s,
+                    "total_relationships": len(relationships),
+                    "active_disruptions": len(open_disruptions),
+                    "open_enquiries": len(scoped_enqs),
+                    "duplicate_candidates": len(dupes),
+                    "vulnerability_score": vuln["vulnerability_score"],
+                    "vulnerability_level": vuln["vulnerability_level"],
+                },
+                "criticality_distribution": vuln["criticality_distribution"],
+                "open_disruptions": open_disruptions,
+                "recent_activities": recent_logs,
+                "top_critical_suppliers": sorted(crit_list, key=lambda x: -x["criticality_score"])[:5],
+            })
+            return
+
+        # ---------------- COMPANIES ----------------
+        if path == "/api/companies" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            q = (self._q(qs, "q") or "").lower().strip()
+            industry = (self._q(qs, "industry") or "").lower().strip()
+            status = (self._q(qs, "verification_status") or "").lower().strip()
+            product = (self._q(qs, "product") or "").lower().strip()
+            ref_lat = self._q(qs, "lat")
+            ref_lon = self._q(qs, "lon")
+            max_dist = self._q(qs, "max_distance_km")
+
+            out = []
+            for c in companies:
+                if q and q not in f"{c['name']} {c['company_code']} {c['location']} {c['industry']} {' '.join(c['required_materials'])} {' '.join(c['required_components'])}".lower():
+                    continue
+                if industry and industry not in c["industry"].lower():
+                    continue
+                if status and c["verification_status"].lower() != status:
+                    continue
+                if product:
+                    all_reqs = " ".join(c["required_materials"] + c["required_components"]).lower()
+                    if product not in all_reqs:
+                        continue
+                dist = None
+                if ref_lat and ref_lon:
+                    dist = haversine_km(float(ref_lat), float(ref_lon), c["latitude"], c["longitude"])
+                    if max_dist and dist > float(max_dist):
+                        continue
+                crels = [r for r in relationships if r["company_id"] == c["id"]]
+                item = dict(c)
+                item["distance_km"] = dist
+                item["supplier_count"] = len({r["supplier_id"] for r in crels})
+                item["single_source_count"] = sum(1 for r in crels if float(r["dependency_pct"]) >= 85)
+                item["active_disruptions"] = sum(1 for d in disruptions if d["company_id"] == c["id"] and d["status"] != "resolved")
+                out.append(item)
+            self._send_json({"companies": out})
+            return
+
+        if path == "/api/companies" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            name = (body.get("name") or "").strip()
+            if not name:
+                self._send_json({"error": "Company name is required."}, 400)
+                return
+            cid = gen_id("COMP")
+            code = (body.get("company_code") or f"CMP-{secrets.token_hex(2).upper()}").strip()
+            now = utc_now()
+            mats = body.get("required_materials") or []
+            if isinstance(mats, str):
+                mats = [x.strip() for x in mats.split(",") if x.strip()]
+            comps = body.get("required_components") or []
+            if isinstance(comps, str):
+                comps = [x.strip() for x in comps.split(",") if x.strip()]
+            lat = float(body.get("latitude") if body.get("latitude") not in (None, "") else 18.5204)
+            lon = float(body.get("longitude") if body.get("longitude") not in (None, "") else 73.8567)
+            if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+                self._send_json({"error": "Coordinates out of range (latitude -90..90, longitude -180..180)."}, 400)
+                return
+            ver = body.get("verification_status") if user["role"] == "admin" else "pending"
+            conn.execute(
+                """INSERT INTO companies (
+                    id, company_code, name, industry, description, location, country, latitude, longitude,
+                    required_materials, required_components, monthly_requirements, production_dependency,
+                    contact_name, contact_email, contact_phone, verification_status, is_demo, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    cid, code, name, body.get("industry") or "Manufacturing",
+                    body.get("description") or "", body.get("location") or "", body.get("country") or "India",
+                    lat, lon,
+                    json.dumps(mats), json.dumps(comps), json.dumps(body.get("monthly_requirements") or {}),
+                    body.get("production_dependency") or "",
+                    body.get("contact_name") or "", body.get("contact_email") or "", body.get("contact_phone") or "",
+                    ver or "pending", 0, now, now,
+                ),
+            )
+            log_audit(conn, user, "CREATE_COMPANY", "company", cid, f"Registered company {name} ({code}).")
+            conn.commit()
+            row = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
+            self._send_json({"company": hydrate_company(row)}, 201)
+            return
+
+        m = re.match(r"^/api/companies/([^/]+)$", path)
+        if m:
+            cid = m.group(1)
+            if method == "GET":
+                user = self._require_auth(conn)
+                if not user:
+                    return
+                row = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Company not found"}, 404)
+                    return
+                comp = hydrate_company(row)
+                companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+                sup_map = {s["id"]: s for s in suppliers}
+                comp_map = {c["id"]: c for c in companies}
+                is_owner_or_admin = user["role"] == "admin" or (user["role"] == "company" and user["entity_id"] == cid)
+                crels = []
+                if is_owner_or_admin:
+                    for r in relationships:
+                        if r["company_id"] == cid:
+                            s = sup_map.get(r["supplier_id"])
+                            rr = dict(r)
+                            rr["supplier_name"] = s["name"] if s else r["supplier_id"]
+                            rr["supplier_status"] = s["operational_status"] if s else "unknown"
+                            rr["supplier_location"] = s["location"] if s else ""
+                            rr["distance_km"] = haversine_km(comp["latitude"], comp["longitude"], s["latitude"], s["longitude"]) if s else None
+                            crels.append(rr)
+                vuln = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid) if is_owner_or_admin else {"vulnerability_score": 0, "vulnerability_level": "Private"}
+                comp_disruptions = [self._enrich_disruption(d, comp_map, sup_map, relationships, suppliers) for d in disruptions if d["company_id"] == cid] if is_owner_or_admin else []
+                comp_enquiries = []
+                if is_owner_or_admin:
+                    for e in enquiries:
+                        if e["company_id"] == cid:
+                            ee = dict(e)
+                            ee["supplier_name"] = sup_map[e["supplier_id"]]["name"] if e["supplier_id"] in sup_map else e["supplier_id"]
+                            comp_enquiries.append(ee)
+                self._send_json({
+                    "company": comp,
+                    "relationships": crels,
+                    "vulnerability": vuln,
+                    "disruptions": comp_disruptions,
+                    "enquiries": comp_enquiries,
+                })
+                return
+
+            if method in ("PUT", "PATCH"):
+                user = self._require_auth(conn, ["admin", "company"])
+                if not user:
+                    return
+                if user["role"] == "company" and user["entity_id"] != cid:
+                    self._send_json({"error": "Forbidden: cannot modify another company."}, 403)
+                    return
+                row = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Company not found"}, 404)
+                    return
+                existing = hydrate_company(row)
+                body = self._read_json()
+                lat = float(body.get("latitude", existing["latitude"]) if body.get("latitude") not in (None, "") else existing["latitude"])
+                lon = float(body.get("longitude", existing["longitude"]) if body.get("longitude") not in (None, "") else existing["longitude"])
+                if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+                    self._send_json({"error": "Coordinates out of range."}, 400)
+                    return
+                fields = {
+                    "name": body.get("name", existing["name"]),
+                    "industry": body.get("industry", existing["industry"]),
+                    "description": body.get("description", existing["description"]),
+                    "location": body.get("location", existing["location"]),
+                    "country": body.get("country", existing["country"]),
+                    "latitude": lat,
+                    "longitude": lon,
+                    "required_materials": json.dumps(body.get("required_materials", existing["required_materials"]) if isinstance(body.get("required_materials", existing["required_materials"]), list) else [x.strip() for x in str(body["required_materials"]).split(",") if x.strip()]),
+                    "required_components": json.dumps(body.get("required_components", existing["required_components"]) if isinstance(body.get("required_components", existing["required_components"]), list) else [x.strip() for x in str(body["required_components"]).split(",") if x.strip()]),
+                    "production_dependency": body.get("production_dependency", existing["production_dependency"]),
+                    "contact_name": body.get("contact_name", existing["contact_name"]),
+                    "contact_email": body.get("contact_email", existing["contact_email"]),
+                    "contact_phone": body.get("contact_phone", existing["contact_phone"]),
+                    "verification_status": body.get("verification_status", existing["verification_status"]) if user["role"] == "admin" else existing["verification_status"],
+                    "updated_at": utc_now(),
+                }
+                sets = ", ".join(f"{k} = ?" for k in fields)
+                conn.execute(f"UPDATE companies SET {sets} WHERE id = ?", list(fields.values()) + [cid])
+                log_audit(conn, user, "UPDATE_COMPANY", "company", cid, f"Updated company record {fields['name']}.")
+                conn.commit()
+                self._send_json({"company": hydrate_company(conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone())})
+                return
+
+            if method == "DELETE":
+                user = self._require_auth(conn, ["admin"])
+                if not user:
+                    return
+                row = conn.execute("SELECT name FROM companies WHERE id = ?", (cid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Company not found"}, 404)
+                    return
+                conn.execute("DELETE FROM companies WHERE id = ?", (cid,))
+                log_audit(conn, user, "DELETE_COMPANY", "company", cid, f"Deleted company {row['name']}.")
+                conn.commit()
+                self._send_json({"ok": True})
+                return
+
+        # ---------------- SUPPLIERS ----------------
+        if path == "/api/suppliers" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            companies_by_id = {c["id"]: c for c in companies}
+            q = (self._q(qs, "q") or "").lower().strip()
+            category = (self._q(qs, "category") or "").lower().strip()
+            industry = (self._q(qs, "industry") or "").lower().strip()
+            country = (self._q(qs, "country") or "").lower().strip()
+            op_status = (self._q(qs, "operational_status") or "").lower().strip()
+            ver_status = (self._q(qs, "verification_status") or "").lower().strip()
+            cert = (self._q(qs, "certification") or "").lower().strip()
+            max_lt = self._q(qs, "max_lead_time")
+            min_cap = self._q(qs, "min_capacity")
+            in_stock_only = parse_bool(self._q(qs, "in_stock_only"))
+            ref_lat = self._q(qs, "lat")
+            ref_lon = self._q(qs, "lon")
+            max_dist = self._q(qs, "max_distance_km")
+
+            out = []
+            for s in suppliers:
+                hay = f"{s['name']} {s['supplier_code']} {s['material_category']} {s['industry']} {s['location']} {s['country']} {' '.join(s['products'])} {json.dumps(s['specifications'])}".lower()
+                if q and q not in hay:
+                    continue
+                if category and category not in s["material_category"].lower():
+                    continue
+                if industry and industry not in s["industry"].lower():
+                    continue
+                if country and country not in s["country"].lower() and country not in s["location"].lower():
+                    continue
+                if op_status and s["operational_status"].lower() != op_status:
+                    continue
+                if ver_status and s["verification_status"].lower() != ver_status:
+                    continue
+                if cert and not any(cert in c.lower() for c in s["certifications"]):
+                    continue
+                if max_lt and (s["lead_time_days"] is None or s["lead_time_days"] > float(max_lt)):
+                    continue
+                if min_cap and (s["monthly_supply_capacity"] is None or s["monthly_supply_capacity"] < float(min_cap)):
+                    continue
+                if in_stock_only and (s["available_inventory"] is None or s["available_inventory"] <= 0):
+                    continue
+                dist = None
+                if ref_lat and ref_lon:
+                    dist = haversine_km(float(ref_lat), float(ref_lon), s["latitude"], s["longitude"])
+                    if max_dist and dist > float(max_dist):
+                        continue
+                crit = compute_supplier_criticality(s, relationships, suppliers, companies_by_id)
+                item = dict(s)
+                item["distance_km"] = dist
+                item["criticality_score"] = crit["criticality_score"]
+                item["criticality_level"] = crit["level"]
+                item["criticality_tier"] = crit["tier"]
+                item["dependent_companies_count"] = crit["dependent_companies_count"]
+                out.append(item)
+            self._send_json({"suppliers": out})
+            return
+
+        if path == "/api/suppliers" and method == "POST":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            body = self._read_json()
+            name = (body.get("name") or "").strip()
+            if not name:
+                self._send_json({"error": "Supplier name is required."}, 400)
+                return
+            sid = gen_id("SUP")
+            code = (body.get("supplier_code") or f"SUP-{secrets.token_hex(2).upper()}").strip()
+            now = utc_now()
+            prods = body.get("products") or []
+            if isinstance(prods, str):
+                prods = [x.strip() for x in prods.split(",") if x.strip()]
+            certs = body.get("certifications") or []
+            if isinstance(certs, str):
+                certs = [x.strip() for x in certs.split(",") if x.strip()]
+            specs = body.get("specifications") or {}
+            if isinstance(specs, str):
+                try:
+                    specs = json.loads(specs)
+                except Exception:
+                    specs = {"notes": specs}
+            lat = float(body.get("latitude") if body.get("latitude") not in (None, "") else 19.0760)
+            lon = float(body.get("longitude") if body.get("longitude") not in (None, "") else 72.8777)
+            if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+                self._send_json({"error": "Coordinates out of range (latitude -90..90, longitude -180..180)."}, 400)
+                return
+            ver = body.get("verification_status") if user["role"] == "admin" else "pending"
+            conn.execute(
+                """INSERT INTO suppliers (
+                    id, supplier_code, name, industry, description, products, material_category, specifications,
+                    production_capacity, monthly_supply_capacity, available_inventory, capacity_unit,
+                    location, country, latitude, longitude, delivery_radius_km, certifications,
+                    lead_time_days, reliability_score, contact_name, contact_email, contact_phone,
+                    operational_status, verification_status, is_demo, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sid, code, name, body.get("industry") or "Specialty Supply",
+                    body.get("description") or "", json.dumps(prods),
+                    body.get("material_category") or "General Components", json.dumps(specs),
+                    float(body["production_capacity"]) if body.get("production_capacity") not in (None, "") else None,
+                    float(body["monthly_supply_capacity"]) if body.get("monthly_supply_capacity") not in (None, "") else None,
+                    float(body["available_inventory"]) if body.get("available_inventory") not in (None, "") else None,
+                    body.get("capacity_unit") or "units/mo",
+                    body.get("location") or "", body.get("country") or "India",
+                    lat, lon,
+                    float(body["delivery_radius_km"]) if body.get("delivery_radius_km") not in (None, "") else None,
+                    json.dumps(certs),
+                    int(body["lead_time_days"]) if body.get("lead_time_days") not in (None, "") else None,
+                    float(body["reliability_score"]) if body.get("reliability_score") not in (None, "") else None,
+                    body.get("contact_name") or "", body.get("contact_email") or "", body.get("contact_phone") or "",
+                    body.get("operational_status") or "active", ver or "pending", 0, now, now,
+                ),
+            )
+            log_audit(conn, user, "CREATE_SUPPLIER", "supplier", sid, f"Registered supplier {name} ({code}).")
+            conn.commit()
+            self._send_json({"supplier": hydrate_supplier(conn.execute("SELECT * FROM suppliers WHERE id = ?", (sid,)).fetchone())}, 201)
+            return
+
+        m = re.match(r"^/api/suppliers/([^/]+)$", path)
+        if m:
+            sid = m.group(1)
+            if method == "GET":
+                user = self._require_auth(conn)
+                if not user:
+                    return
+                row = conn.execute("SELECT * FROM suppliers WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Supplier not found"}, 404)
+                    return
+                sup = hydrate_supplier(row)
+                companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+                comp_map = {c["id"]: c for c in companies}
+                crit = compute_supplier_criticality(sup, relationships, suppliers, comp_map)
+                is_owner_or_admin = user["role"] == "admin" or (user["role"] == "supplier" and user["entity_id"] == sid)
+                srels = []
+                if is_owner_or_admin or user["role"] == "company":
+                    for r in relationships:
+                        if r["supplier_id"] == sid:
+                            if user["role"] == "company" and r["company_id"] != user["entity_id"]:
+                                continue
+                            rr = dict(r)
+                            c = comp_map.get(r["company_id"])
+                            rr["company_name"] = c["name"] if c else r["company_id"]
+                            rr["company_location"] = c["location"] if c else ""
+                            srels.append(rr)
+                sup_enq = []
+                if is_owner_or_admin:
+                    for e in enquiries:
+                        if e["supplier_id"] == sid:
+                            ee = dict(e)
+                            ee["company_name"] = comp_map[e["company_id"]]["name"] if e["company_id"] in comp_map else e["company_id"]
+                            sup_enq.append(ee)
+                # Also compute alternatives for its top material
+                alts = []
+                if sup["products"]:
+                    ref_comp = comp_map.get(srels[0]["company_id"]) if srels else (companies[0] if companies else None)
+                    if ref_comp:
+                        alts = find_alternative_suppliers(ref_comp, sup["products"][0], 50.0, suppliers, exclude_supplier_ids={sid})[:5]
+                self._send_json({
+                    "supplier": sup,
+                    "criticality": crit,
+                    "relationships": srels,
+                    "enquiries": sup_enq,
+                    "alternatives": alts,
+                })
+                return
+
+            if method in ("PUT", "PATCH"):
+                user = self._require_auth(conn, ["admin", "supplier"])
+                if not user:
+                    return
+                if user["role"] == "supplier" and user["entity_id"] != sid:
+                    self._send_json({"error": "Forbidden: cannot modify another supplier."}, 403)
+                    return
+                row = conn.execute("SELECT * FROM suppliers WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Supplier not found"}, 404)
+                    return
+                existing = hydrate_supplier(row)
+                body = self._read_json()
+                prods = body.get("products", existing["products"])
+                if isinstance(prods, str):
+                    prods = [x.strip() for x in prods.split(",") if x.strip()]
+                certs = body.get("certifications", existing["certifications"])
+                if isinstance(certs, str):
+                    certs = [x.strip() for x in certs.split(",") if x.strip()]
+                lat = float(body.get("latitude", existing["latitude"]) if body.get("latitude") not in (None, "") else existing["latitude"])
+                lon = float(body.get("longitude", existing["longitude"]) if body.get("longitude") not in (None, "") else existing["longitude"])
+                if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+                    self._send_json({"error": "Coordinates out of range."}, 400)
+                    return
+                specs = body.get("specifications", existing["specifications"])
+                if isinstance(specs, str):
+                    specs_s = specs.strip()
+                    if not specs_s:
+                        specs = {}
+                    else:
+                        try:
+                            specs = json.loads(specs_s)
+                        except Exception:
+                            specs = {"notes": specs_s}
+                fields = {
+                    "name": body.get("name", existing["name"]),
+                    "industry": body.get("industry", existing["industry"]),
+                    "description": body.get("description", existing["description"]),
+                    "products": json.dumps(prods),
+                    "material_category": body.get("material_category", existing["material_category"]),
+                    "specifications": json.dumps(specs),
+                    "production_capacity": float(body["production_capacity"]) if body.get("production_capacity") not in (None, "") else existing["production_capacity"],
+                    "monthly_supply_capacity": float(body["monthly_supply_capacity"]) if body.get("monthly_supply_capacity") not in (None, "") else existing["monthly_supply_capacity"],
+                    "available_inventory": float(body["available_inventory"]) if body.get("available_inventory") not in (None, "") else existing["available_inventory"],
+                    "capacity_unit": body.get("capacity_unit", existing["capacity_unit"]),
+                    "location": body.get("location", existing["location"]),
+                    "country": body.get("country", existing["country"]),
+                    "latitude": lat,
+                    "longitude": lon,
+                    "delivery_radius_km": float(body["delivery_radius_km"]) if body.get("delivery_radius_km") not in (None, "") else existing["delivery_radius_km"],
+                    "certifications": json.dumps(certs),
+                    "lead_time_days": int(body["lead_time_days"]) if body.get("lead_time_days") not in (None, "") else existing["lead_time_days"],
+                    "contact_name": body.get("contact_name", existing["contact_name"]),
+                    "contact_email": body.get("contact_email", existing["contact_email"]),
+                    "contact_phone": body.get("contact_phone", existing["contact_phone"]),
+                    "operational_status": body.get("operational_status", existing["operational_status"]),
+                    "verification_status": body.get("verification_status", existing["verification_status"]) if user["role"] == "admin" else existing["verification_status"],
+                    "updated_at": utc_now(),
+                }
+                sets = ", ".join(f"{k} = ?" for k in fields)
+                conn.execute(f"UPDATE suppliers SET {sets} WHERE id = ?", list(fields.values()) + [sid])
+                log_audit(conn, user, "UPDATE_SUPPLIER", "supplier", sid, f"Updated supplier {fields['name']} (status: {fields['operational_status']}).")
+                conn.commit()
+                self._send_json({"supplier": hydrate_supplier(conn.execute("SELECT * FROM suppliers WHERE id = ?", (sid,)).fetchone())})
+                return
+
+            if method == "DELETE":
+                user = self._require_auth(conn, ["admin"])
+                if not user:
+                    return
+                row = conn.execute("SELECT name FROM suppliers WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    self._send_json({"error": "Supplier not found"}, 404)
+                    return
+                conn.execute("DELETE FROM suppliers WHERE id = ?", (sid,))
+                log_audit(conn, user, "DELETE_SUPPLIER", "supplier", sid, f"Deleted supplier {row['name']}.")
+                conn.commit()
+                self._send_json({"ok": True})
+                return
+
+        # ---------------- ADMIN VERIFICATION ----------------
+        m = re.match(r"^/api/admin/verify/(company|supplier)/([^/]+)$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            etype, eid = m.group(1), m.group(2)
+            body = self._read_json()
+            status = body.get("status", "verified")
+            if status not in ("verified", "rejected", "pending"):
+                self._send_json({"error": "Invalid verification status"}, 400)
+                return
+            table = "companies" if etype == "company" else "suppliers"
+            cur = conn.execute(f"UPDATE {table} SET verification_status = ?, updated_at = ? WHERE id = ?", (status, utc_now(), eid))
+            if cur.rowcount == 0:
+                self._send_json({"error": f"{etype.title()} not found"}, 404)
+                return
+            log_audit(conn, user, f"VERIFY_{etype.upper()}", etype, eid, f"Set verification status to {status}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": eid, "verification_status": status})
+            return
+
+        if path == "/api/admin/duplicates" and method == "GET":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            _, suppliers, _, _, _ = self._load_all(conn)
+            self._send_json({"duplicates": detect_duplicates(suppliers)})
+            return
+
+        if path == "/api/admin/import/suppliers" and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            rows = body.get("records") or []
+            csv_text = body.get("csv_text")
+            if csv_text and not rows:
+                reader = csv.DictReader(io.StringIO(str(csv_text).strip()))
+                for r in reader:
+                    rows.append({(k or "").strip().lower().replace(" ", "_"): (v or "").strip() for k, v in r.items()})
+            imported = 0
+            now = utc_now()
+            for r in rows:
+                name = (r.get("name") or "").strip()
+                if not name:
+                    continue
+                sid = gen_id("SUP")
+                code = r.get("supplier_code") or f"SUP-{secrets.token_hex(2).upper()}"
+                prods = r.get("products") or []
+                if isinstance(prods, str):
+                    prods = [x.strip() for x in prods.split(";") if x.strip()]
+                certs = r.get("certifications") or []
+                if isinstance(certs, str):
+                    certs = [x.strip() for x in certs.split(";") if x.strip()]
+                conn.execute(
+                    """INSERT INTO suppliers (
+                        id, supplier_code, name, industry, description, products, material_category, specifications,
+                        production_capacity, monthly_supply_capacity, available_inventory, capacity_unit,
+                        location, country, latitude, longitude, delivery_radius_km, certifications,
+                        lead_time_days, reliability_score, contact_name, contact_email, contact_phone,
+                        operational_status, verification_status, is_demo, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        sid, code, name, r.get("industry") or "Imported Industry",
+                        r.get("description") or "Imported via Admin Data Manager",
+                        json.dumps(prods), r.get("material_category") or "General",
+                        json.dumps(r.get("specifications") or {}),
+                        float(r["production_capacity"]) if r.get("production_capacity") not in (None, "") else None,
+                        float(r["monthly_supply_capacity"]) if r.get("monthly_supply_capacity") not in (None, "") else None,
+                        float(r["available_inventory"]) if r.get("available_inventory") not in (None, "") else None,
+                        r.get("capacity_unit") or "units/mo",
+                        r.get("location") or "Unknown", r.get("country") or "India",
+                        float(r.get("latitude") or 19.076), float(r.get("longitude") or 72.8777),
+                        float(r["delivery_radius_km"]) if r.get("delivery_radius_km") not in (None, "") else 1500.0,
+                        json.dumps(certs),
+                        int(r["lead_time_days"]) if r.get("lead_time_days") not in (None, "") else None,
+                        None, r.get("contact_name") or "", r.get("contact_email") or "", r.get("contact_phone") or "",
+                        r.get("operational_status") or "active", "pending", 0, now, now,
+                    ),
+                )
+                imported += 1
+            log_audit(conn, user, "IMPORT_SUPPLIERS", "supplier", "BATCH", f"Imported {imported} supplier record(s).")
+            conn.commit()
+            self._send_json({"ok": True, "imported": imported})
+            return
+
+        # ---------------- RELATIONSHIPS ----------------
+        if path == "/api/relationships" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            cid = self._q(qs, "company_id")
+            sid = self._q(qs, "supplier_id")
+            if user["role"] == "company":
+                cid = user["entity_id"]
+            elif user["role"] == "supplier":
+                sid = user["entity_id"]
+            out = []
+            for r in relationships:
+                if cid and r["company_id"] != cid:
+                    continue
+                if sid and r["supplier_id"] != sid:
+                    continue
+                rr = dict(r)
+                c = comp_map.get(r["company_id"])
+                s = sup_map.get(r["supplier_id"])
+                rr["company_name"] = c["name"] if c else r["company_id"]
+                rr["supplier_name"] = s["name"] if s else r["supplier_id"]
+                rr["supplier_status"] = s["operational_status"] if s else "unknown"
+                rr["supplier_location"] = s["location"] if s else ""
+                rr["distance_km"] = haversine_km(c["latitude"], c["longitude"], s["latitude"], s["longitude"]) if (c and s) else None
+                # Quick alternative count
+                alts = 0
+                if c and s:
+                    alts = sum(1 for osup in suppliers if osup["id"] != s["id"] and osup["operational_status"] == "active" and any(r["material_name"].lower().split()[0] in p.lower() for p in osup["products"]))
+                rr["alternative_count"] = alts
+                out.append(rr)
+            self._send_json({"relationships": out})
+            return
+
+        if path == "/api/relationships" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            rel_cid = user["entity_id"] if user["role"] == "company" else body.get("company_id")
+            if not rel_cid or not body.get("supplier_id") or not (body.get("material_name") or "").strip():
+                self._send_json({"error": "company_id, supplier_id, and material_name are required."}, 400)
+                return
+            rid = gen_id("REL")
+            conn.execute(
+                """INSERT INTO relationships (
+                    id, company_id, supplier_id, material_name, material_type, supply_quantity_monthly, unit,
+                    dependency_pct, essentiality, switching_difficulty, status, notes, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid, rel_cid, body["supplier_id"], body["material_name"].strip(),
+                    body.get("material_type") or "raw_material",
+                    float(body.get("supply_quantity_monthly") or 50), body.get("unit") or "tons/mo",
+                    max(0.0, min(100.0, float(body.get("dependency_pct") if body.get("dependency_pct") not in (None, "") else 100))),
+                    body.get("essentiality") or "high",
+                    body.get("switching_difficulty") or "medium",
+                    body.get("status") or "active",
+                    body.get("notes") or "", utc_now(),
+                ),
+            )
+            log_audit(conn, user, "CREATE_RELATIONSHIP", "relationship", rid, f"Linked {body['company_id']} -> {body['supplier_id']} ({body['material_name']}).")
+            conn.commit()
+            self._send_json({"ok": True, "id": rid}, 201)
+            return
+
+        m = re.match(r"^/api/relationships/([^/]+)$", path)
+        if m and method in ("PUT", "PATCH"):
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rid = m.group(1)
+            row = conn.execute("SELECT * FROM relationships WHERE id = ?", (rid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Relationship not found"}, 404)
+                return
+            existing = dict(row)
+            body = self._read_json()
+            conn.execute(
+                """UPDATE relationships SET material_name=?, material_type=?, supply_quantity_monthly=?, unit=?,
+                   dependency_pct=?, essentiality=?, switching_difficulty=?, status=?, notes=? WHERE id=?""",
+                (
+                    body.get("material_name", existing["material_name"]),
+                    body.get("material_type", existing["material_type"]),
+                    float(body.get("supply_quantity_monthly") if body.get("supply_quantity_monthly") not in (None, "") else existing["supply_quantity_monthly"]),
+                    body.get("unit", existing["unit"]),
+                    max(0.0, min(100.0, float(body.get("dependency_pct") if body.get("dependency_pct") not in (None, "") else existing["dependency_pct"]))),
+                    body.get("essentiality", existing["essentiality"]),
+                    body.get("switching_difficulty", existing["switching_difficulty"]),
+                    body.get("status", existing["status"]),
+                    body.get("notes", existing["notes"]),
+                    rid,
+                ),
+            )
+            log_audit(conn, user, "UPDATE_RELATIONSHIP", "relationship", rid, "Updated supply relationship.")
+            conn.commit()
+            self._send_json({"ok": True, "id": rid})
+            return
+
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rid = m.group(1)
+            conn.execute("DELETE FROM relationships WHERE id = ?", (rid,))
+            log_audit(conn, user, "DELETE_RELATIONSHIP", "relationship", rid, "Removed supply relationship.")
+            conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        # ---------------- MATCHING ENGINE ----------------
+        if path == "/api/match" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            company_id = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or "COMP-001")
+            company = comp_map.get(company_id) or (companies[0] if companies else None)
+            if not company:
+                self._send_json({"error": "No companies available"}, 404)
+                return
+            material = body.get("material_name") or "EV-Grade Silicon Electrical Steel"
+            qty = float(body.get("required_qty") or 0)
+            exclude = set(body.get("exclude_supplier_ids") or [])
+            if body.get("failed_supplier_id"):
+                exclude.add(body["failed_supplier_id"])
+            max_dist = float(body["max_distance_km"]) if body.get("max_distance_km") not in (None, "") else None
+            certs = body.get("required_certs")
+            only_verified = bool(body.get("only_verified", False))
+            target_spec = body.get("target_spec")
+
+            matches = find_alternative_suppliers(
+                company=company,
+                material_name=material,
+                required_qty=qty,
+                all_suppliers=suppliers,
+                exclude_supplier_ids=exclude,
+                max_distance_km=max_dist,
+                required_certs=certs,
+                target_spec=target_spec,
+                only_verified=only_verified,
+            )
+            self._send_json({
+                "company": {"id": company["id"], "name": company["name"], "location": company["location"], "latitude": company["latitude"], "longitude": company["longitude"]},
+                "material_name": material,
+                "required_qty": qty or (company["monthly_requirements"].get(material, {}).get("qty") or 50),
+                "weights": MATCH_WEIGHTS,
+                "matches": matches,
+                "excluded_supplier_ids": sorted(list(exclude)),
+            })
+            return
+
+        # ---------------- DISRUPTIONS & FLAGSHIP RECOVERY WORKFLOW ----------------
+        if path == "/api/disruptions" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            cid = self._q(qs, "company_id")
+            if user["role"] == "company":
+                cid = user["entity_id"]
+            out = [
+                self._enrich_disruption(d, comp_map, sup_map, relationships, suppliers)
+                for d in disruptions
+                if (not cid or d["company_id"] == cid) and (user["role"] != "supplier" or d["supplier_id"] == user["entity_id"])
+            ]
+            self._send_json({"disruptions": out})
+            return
+
+        if path == "/api/disruptions" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            company_id = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or "COMP-001")
+            supplier_id = body.get("supplier_id")
+            if not supplier_id:
+                self._send_json({"error": "supplier_id is required"}, 400)
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            if company_id not in comp_map or supplier_id not in sup_map:
+                self._send_json({"error": "Company or supplier not found"}, 404)
+                return
+
+            # Find affected relationships & materials
+            aff_rels = [r for r in relationships if r["company_id"] == company_id and r["supplier_id"] == supplier_id]
+            aff_mats = body.get("affected_materials") or [r["material_name"] for r in aff_rels]
+            if not aff_mats:
+                aff_mats = sup_map[supplier_id]["products"][:1]
+            rel_id = aff_rels[0]["id"] if aff_rels else None
+
+            did = gen_id("DIS")
+            now = utc_now()
+            reason = body.get("reason") or "Unplanned plant shutdown & logistics disruption (simulated scenario)."
+            severity = body.get("severity") or "critical"
+            est_days = int(body.get("estimated_duration_days") or 21)
+
+            conn.execute(
+                """INSERT INTO disruptions (
+                    id, company_id, supplier_id, relationship_id, affected_materials, reason, severity,
+                    status, estimated_duration_days, selected_alternative_id, reported_by, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (did, company_id, supplier_id, rel_id, json.dumps(aff_mats), reason, severity, "open", est_days, None, user["id"] if user else "DEMO", now, now),
+            )
+            conn.execute("UPDATE suppliers SET operational_status = 'disrupted', updated_at = ? WHERE id = ?", (now, supplier_id))
+            conn.execute("UPDATE relationships SET status = 'disrupted' WHERE supplier_id = ?", (supplier_id,))
+            log_audit(conn, user, "REPORT_DISRUPTION", "disruption", did, f"Reported disruption for {sup_map[supplier_id]['name']} affecting {comp_map[company_id]['name']} ({', '.join(aff_mats)}).")
+            conn.commit()
+
+            # Build full immediate analysis payload
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            dis = next(d for d in disruptions if d["id"] == did)
+            report = self._build_disruption_report(dis, comp_map, sup_map, relationships, suppliers, disruptions)
+            self._send_json({"disruption": report["disruption"], "report": report}, 201)
+            return
+
+        if path == "/api/disruptions/reset-demo" and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            conn.execute("UPDATE suppliers SET operational_status = 'active', updated_at = ? WHERE id = 'SUP-001'", (utc_now(),))
+            conn.execute("UPDATE relationships SET status = 'active' WHERE supplier_id = 'SUP-001'")
+            conn.execute("DELETE FROM relationships WHERE notes LIKE '%[RECOVERY]%'")
+            conn.execute("DELETE FROM enquiries WHERE disruption_id IS NOT NULL")
+            conn.execute("DELETE FROM disruptions")
+            log_audit(conn, user, "RESET_DEMO_SCENARIO", "system", "DEMO", "Reset flagship supplier disruption demo scenario to healthy baseline.")
+            conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        m = re.match(r"^/api/disruptions/([^/]+)/report$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            did = m.group(1)
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            dis = next((d for d in disruptions if d["id"] == did), None)
+            if not dis:
+                self._send_json({"error": "Disruption not found"}, 404)
+                return
+            if user["role"] == "company" and dis["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden: cannot view another company's disruption report."}, 403)
+                return
+            if user["role"] == "supplier" and dis["supplier_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden: cannot view this disruption report."}, 403)
+                return
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            self._send_json(self._build_disruption_report(dis, comp_map, sup_map, relationships, suppliers, disruptions))
+            return
+
+        m = re.match(r"^/api/disruptions/([^/]+)/status$", path)
+        if m and method in ("POST", "PATCH"):
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            did = m.group(1)
+            body = self._read_json()
+            new_status = body.get("status", "recovering")
+            alt_id = body.get("selected_alternative_id")
+            if new_status not in ("open", "analyzing", "matching", "enquiry_sent", "recovering", "resolved"):
+                self._send_json({"error": "Invalid status"}, 400)
+                return
+            row = conn.execute("SELECT * FROM disruptions WHERE id = ?", (did,)).fetchone()
+            if not row:
+                self._send_json({"error": "Disruption not found"}, 404)
+                return
+            if user["role"] == "company" and row["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden: cannot update another company's disruption."}, 403)
+                return
+            now = utc_now()
+            conn.execute(
+                "UPDATE disruptions SET status = ?, selected_alternative_id = COALESCE(?, selected_alternative_id), updated_at = ? WHERE id = ?",
+                (new_status, alt_id, now, did),
+            )
+            if new_status == "resolved":
+                conn.execute("UPDATE suppliers SET operational_status = 'active', updated_at = ? WHERE id = ?", (now, row["supplier_id"]))
+                conn.execute("UPDATE relationships SET status = 'active' WHERE supplier_id = ? AND company_id = ?", (row["supplier_id"], row["company_id"]))
+                if alt_id:
+                    mats = json.loads(row["affected_materials"] or "[]")
+                    mat = mats[0] if mats else "Recovered Material"
+                    exists = conn.execute("SELECT id FROM relationships WHERE company_id = ? AND supplier_id = ? AND material_name = ?", (row["company_id"], alt_id, mat)).fetchone()
+                    if not exists:
+                        conn.execute(
+                            """INSERT INTO relationships (id, company_id, supplier_id, material_name, material_type, supply_quantity_monthly, unit, dependency_pct, essentiality, switching_difficulty, status, notes, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (gen_id("REL"), row["company_id"], alt_id, mat, "raw_material", 80, "tons/mo", 65, "critical", "medium", "active", "[RECOVERY] Activated via LIFELINE GRAPH disruption recovery workflow.", now),
+                        )
+            log_audit(conn, user, "UPDATE_DISRUPTION", "disruption", did, f"Disruption status transitioned to {new_status.upper()}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": did, "status": new_status})
+            return
+
+        # ---------------- ENQUIRIES & SUPPLIER OPPORTUNITIES ----------------
+        if path == "/api/enquiries" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, _, _, enquiries = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            cid = self._q(qs, "company_id")
+            sid = self._q(qs, "supplier_id")
+            did = self._q(qs, "disruption_id")
+            if user["role"] == "company":
+                cid = user["entity_id"]
+            elif user["role"] == "supplier":
+                sid = user["entity_id"]
+            out = []
+            for e in enquiries:
+                if cid and e["company_id"] != cid:
+                    continue
+                if sid and e["supplier_id"] != sid:
+                    continue
+                if did and e["disruption_id"] != did:
+                    continue
+                ee = dict(e)
+                c = comp_map.get(e["company_id"])
+                s = sup_map.get(e["supplier_id"])
+                ee["company_name"] = c["name"] if c else e["company_id"]
+                ee["company_location"] = c["location"] if c else ""
+                ee["supplier_name"] = s["name"] if s else e["supplier_id"]
+                ee["supplier_location"] = s["location"] if s else ""
+                ee["distance_km"] = haversine_km(c["latitude"], c["longitude"], s["latitude"], s["longitude"]) if (c and s) else None
+                out.append(ee)
+            self._send_json({"enquiries": out})
+            return
+
+        if path == "/api/enquiries" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            eid = gen_id("ENQ")
+            now = utc_now()
+            cid = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or "COMP-001")
+            sid = body.get("supplier_id")
+            if not sid or not body.get("material_name"):
+                self._send_json({"error": "supplier_id and material_name are required"}, 400)
+                return
+            dis_id = body.get("disruption_id")
+            conn.execute(
+                """INSERT INTO enquiries (
+                    id, disruption_id, company_id, supplier_id, material_name, required_quantity, unit,
+                    target_lead_time_days, message, status, supplier_response, quoted_lead_time_days,
+                    quoted_capacity, match_score, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    eid, dis_id, cid, sid, body["material_name"],
+                    float(body.get("required_quantity") or 100), body.get("unit") or "tons/mo",
+                    int(body.get("target_lead_time_days") or 14),
+                    body.get("message") or "Urgent replacement supply enquiry sent via LIFELINE GRAPH.",
+                    "pending", None, None, None,
+                    float(body["match_score"]) if body.get("match_score") not in (None, "") else None,
+                    now, now,
+                ),
+            )
+            if dis_id:
+                conn.execute(
+                    "UPDATE disruptions SET status = 'enquiry_sent', selected_alternative_id = ?, updated_at = ? WHERE id = ?",
+                    (sid, now, dis_id),
+                )
+            log_audit(conn, user, "SEND_ENQUIRY", "enquiry", eid, f"Company {cid} sent supply enquiry to {sid} for {body['material_name']}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": eid}, 201)
+            return
+
+        m = re.match(r"^/api/enquiries/([^/]+)/respond$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            eid = m.group(1)
+            body = self._read_json()
+            row = conn.execute("SELECT * FROM enquiries WHERE id = ?", (eid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Enquiry not found"}, 404)
+                return
+            if user["role"] == "supplier" and row["supplier_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden: cannot respond to another supplier's enquiry."}, 403)
+                return
+            new_status = body.get("status") or "accepted"
+            if new_status not in ("reviewed", "quoted", "accepted", "declined", "active_supply"):
+                self._send_json({"error": "Invalid enquiry status"}, 400)
+                return
+            now = utc_now()
+            conn.execute(
+                """UPDATE enquiries SET status = ?, supplier_response = ?, quoted_lead_time_days = ?,
+                   quoted_capacity = ?, updated_at = ? WHERE id = ?""",
+                (
+                    new_status,
+                    body.get("supplier_response") or "Confirmed availability and emergency allocation.",
+                    int(body["quoted_lead_time_days"]) if body.get("quoted_lead_time_days") not in (None, "") else row["target_lead_time_days"],
+                    float(body["quoted_capacity"]) if body.get("quoted_capacity") not in (None, "") else row["required_quantity"],
+                    now, eid,
+                ),
+            )
+            # Advance linked disruption automatically when supplier accepts or activates!
+            if row["disruption_id"] and new_status in ("quoted", "accepted", "active_supply"):
+                dis_status = "recovering" if new_status in ("quoted", "accepted") else "resolved"
+                conn.execute(
+                    "UPDATE disruptions SET status = ?, selected_alternative_id = ?, updated_at = ? WHERE id = ?",
+                    (dis_status, row["supplier_id"], now, row["disruption_id"]),
+                )
+                if new_status == "active_supply":
+                    exists = conn.execute("SELECT id FROM relationships WHERE company_id = ? AND supplier_id = ? AND material_name = ?", (row["company_id"], row["supplier_id"], row["material_name"])).fetchone()
+                    if not exists:
+                        conn.execute(
+                            """INSERT INTO relationships (id, company_id, supplier_id, material_name, material_type, supply_quantity_monthly, unit, dependency_pct, essentiality, switching_difficulty, status, notes, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (gen_id("REL"), row["company_id"], row["supplier_id"], row["material_name"], "raw_material",
+                             float(body.get("quoted_capacity") or row["required_quantity"]), row["unit"], 70, "critical", "medium", "recovering",
+                             "[RECOVERY] Activated replacement supplier via enquiry acceptance.", now),
+                        )
+            log_audit(conn, user, "RESPOND_ENQUIRY", "enquiry", eid, f"Supplier responded with status {new_status.upper()}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": eid, "status": new_status})
+            return
+
+        if path == "/api/opportunities" and method == "GET":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            sid = user["entity_id"] if user["role"] == "supplier" else (self._q(qs, "supplier_id") or "SUP-006")
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            sup = next((s for s in suppliers if s["id"] == sid), None)
+            if not sup:
+                self._send_json({"error": "Supplier not found"}, 404)
+                return
+            opps = []
+            for c in companies:
+                all_needs = c["required_materials"] + c["required_components"]
+                for mat in all_needs:
+                    matches = find_alternative_suppliers(c, mat, 0, [sup], min_product_score=50.0)
+                    if matches:
+                        m0 = matches[0]
+                        already_linked = any(r["company_id"] == c["id"] and r["supplier_id"] == sid and r["material_name"] == mat for r in relationships)
+                        disrupted_here = any(d["company_id"] == c["id"] and mat in d["affected_materials"] and d["status"] != "resolved" for d in disruptions)
+                        req = c["monthly_requirements"].get(mat, {})
+                        opps.append({
+                            "company_id": c["id"],
+                            "company_name": c["name"],
+                            "industry": c["industry"],
+                            "location": c["location"],
+                            "verification_status": c["verification_status"],
+                            "material_name": mat,
+                            "required_qty": req.get("qty"),
+                            "unit": req.get("unit", sup["capacity_unit"]),
+                            "required_spec": req.get("spec"),
+                            "distance_km": m0["distance_km"],
+                            "match_score": m0["match_score"],
+                            "suitability": m0["suitability"],
+                            "capacity_coverage_pct": m0["capacity_coverage_pct"],
+                            "already_linked": already_linked,
+                            "urgent_disruption": disrupted_here,
+                        })
+            opps.sort(key=lambda x: (0 if x["urgent_disruption"] else 1, -x["match_score"]))
+            self._send_json({"supplier": {"id": sup["id"], "name": sup["name"]}, "opportunities": opps})
+            return
+
+        # ---------------- AI ANALYST & CHATBOT ASSISTANT ----------------
+        if path == "/api/ai/analyst" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            target_cid = user["entity_id"] if user["role"] == "company" else (self._q(qs, "company_id") or "COMP-001")
+            comp = comp_map.get(target_cid) or (companies[0] if companies else None)
+            if not comp:
+                self._send_json({"error": "Company not found"}, 404)
+                return
+            report = build_ai_analyst_report(comp, companies, suppliers, relationships, disruptions)
+            self._send_json(report)
+            return
+
+        if path == "/api/ai/chat" and method == "POST":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            body = self._read_json()
+            msg = str(body.get("message") or "").strip()
+            companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+            reply = answer_chatbot_message(msg, user, companies, suppliers, relationships, disruptions, enquiries)
+            self._send_json(reply)
+            return
+
+        # ---------------- ANALYTICS: CRITICALITY & VULNERABILITY ----------------
+        if path == "/api/analytics/criticality" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            items = [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers]
+            items.sort(key=lambda x: -x["criticality_score"])
+            self._send_json({
+                "methodology": (
+                    "Composite criticality score (0-100): Dependent companies (25%), Single-source share (25%), "
+                    "Alternative scarcity (20%), Material essentiality (20%), Switching difficulty (10%)."
+                ),
+                "suppliers": items,
+            })
+            return
+
+        if path == "/api/analytics/vulnerability" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            self._send_json(compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid))
+            return
+
+        # ---------------- NETWORK GRAPH ----------------
+        if path == "/api/graph" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            cid = self._q(qs, "company_id")
+            show_alts = parse_bool(self._q(qs, "show_alternatives", "true"))
+
+            nodes = []
+            edges = []
+            seen_nodes = set()
+
+            scoped_companies = [c for c in companies if not cid or c["id"] == cid]
+            for c in scoped_companies:
+                nodes.append({
+                    "id": c["id"], "label": c["name"], "short": c["company_code"],
+                    "type": "company", "industry": c["industry"], "location": c["location"],
+                    "status": c["verification_status"], "lat": c["latitude"], "lon": c["longitude"],
+                })
+                seen_nodes.add(c["id"])
+
+            scoped_rels = [r for r in relationships if not cid or r["company_id"] == cid]
+            for r in scoped_rels:
+                s = sup_map.get(r["supplier_id"])
+                if not s:
+                    continue
+                if s["id"] not in seen_nodes:
+                    crit = compute_supplier_criticality(s, relationships, suppliers, comp_map)
+                    nodes.append({
+                        "id": s["id"], "label": s["name"], "short": s["supplier_code"],
+                        "type": "supplier", "category": s["material_category"], "location": s["location"],
+                        "status": s["operational_status"], "verification": s["verification_status"],
+                        "criticality_score": crit["criticality_score"], "criticality_tier": crit["tier"],
+                        "lat": s["latitude"], "lon": s["longitude"],
+                    })
+                    seen_nodes.add(s["id"])
+                edges.append({
+                    "id": r["id"], "source": r["company_id"], "target": r["supplier_id"],
+                    "label": r["material_name"], "qty": f"{r['supply_quantity_monthly']:g} {r['unit']}",
+                    "dependency_pct": r["dependency_pct"], "essentiality": r["essentiality"],
+                    "status": "disrupted" if s["operational_status"] == "disrupted" else r["status"],
+                    "kind": "primary" if r["dependency_pct"] >= 50 else "backup",
+                })
+
+            # Recovery / Alternative edges for active disruptions or requested company
+            active_dis = [d for d in disruptions if d["status"] != "resolved" and (not cid or d["company_id"] == cid)]
+            if show_alts:
+                for d in active_dis:
+                    c = comp_map.get(d["company_id"])
+                    if not c or not d["affected_materials"]:
+                        continue
+                    alts = find_alternative_suppliers(c, d["affected_materials"][0], 0, suppliers, exclude_supplier_ids={d["supplier_id"]})
+                    for alt in [a for a in alts if a["supplier"]["operational_status"] == "active"][:3]:
+                        asup = alt["supplier"]
+                        if asup["id"] not in seen_nodes:
+                            crit = compute_supplier_criticality(asup, relationships, suppliers, comp_map)
+                            nodes.append({
+                                "id": asup["id"], "label": asup["name"], "short": asup["supplier_code"],
+                                "type": "supplier", "category": asup["material_category"], "location": asup["location"],
+                                "status": asup["operational_status"], "verification": asup["verification_status"],
+                                "criticality_score": crit["criticality_score"], "criticality_tier": crit["tier"],
+                                "is_recovery_candidate": True, "lat": asup["latitude"], "lon": asup["longitude"],
+                            })
+                            seen_nodes.add(asup["id"])
+                        edges.append({
+                            "id": f"ALT-{d['id']}-{asup['id']}", "source": c["id"], "target": asup["id"],
+                            "label": f"Alt ({alt['match_score']}%)", "qty": f"{alt['distance_km']} km",
+                            "dependency_pct": 0, "essentiality": "recovery",
+                            "status": "selected_recovery" if d.get("selected_alternative_id") == asup["id"] else "alternative",
+                            "kind": "alternative", "match_score": alt["match_score"],
+                        })
+
+            self._send_json({"nodes": nodes, "edges": edges, "active_disruptions": active_dis})
+            return
+
+        # ---------------- MAP DATA ----------------
+        if path == "/api/map-data" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            enriched_suppliers = []
+            for s in suppliers:
+                crit = compute_supplier_criticality(s, relationships, suppliers, comp_map)
+                es = dict(s)
+                es["criticality_score"] = crit["criticality_score"]
+                es["criticality_tier"] = crit["tier"]
+                es["criticality_level"] = crit["level"]
+                es["dependent_companies_count"] = crit["dependent_companies_count"]
+                enriched_suppliers.append(es)
+            self._send_json({
+                "companies": companies,
+                "suppliers": enriched_suppliers,
+                "relationships": relationships,
+                "disruptions": [self._enrich_disruption(d, comp_map, sup_map, relationships, suppliers) for d in disruptions if d["status"] != "resolved"],
+            })
+            return
+
+        # ---------------- AUDIT LOGS & EXPORTS ----------------
+        if path == "/api/audit-logs" and method == "GET":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            limit = max(1, min(200, int(self._q(qs, "limit", "60"))))
+            rows = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+            self._send_json({"logs": rows})
+            return
+
+        if path == "/api/export/suppliers.csv" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            _, suppliers, _, _, _ = self._load_all(conn)
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["ID", "Code", "Name", "Category", "Industry", "Products", "Location", "Country", "Latitude", "Longitude", "Monthly Capacity", "Inventory", "Lead Time Days", "Certifications", "Status", "Verification", "Demo Sample"])
+            for s in suppliers:
+                writer.writerow([
+                    s["id"], s["supplier_code"], s["name"], s["material_category"], s["industry"],
+                    "; ".join(s["products"]), s["location"], s["country"], s["latitude"], s["longitude"],
+                    s["monthly_supply_capacity"], s["available_inventory"], s["lead_time_days"],
+                    "; ".join(s["certifications"]), s["operational_status"], s["verification_status"], s["is_demo"],
+                ])
+            self._send_text(buf.getvalue(), "text/csv; charset=utf-8", filename="lifeline_graph_suppliers.csv")
+            return
+
+        if path == "/api/export/companies.csv" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            companies, _, _, _, _ = self._load_all(conn)
+            if user["role"] == "company":
+                companies = [c for c in companies if c["id"] == user["entity_id"]]
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["ID", "Code", "Name", "Industry", "Location", "Country", "Latitude", "Longitude", "Required Materials", "Required Components", "Verification", "Demo Sample"])
+            for c in companies:
+                writer.writerow([
+                    c["id"], c["company_code"], c["name"], c["industry"], c["location"], c["country"],
+                    c["latitude"], c["longitude"], "; ".join(c["required_materials"]), "; ".join(c["required_components"]),
+                    c["verification_status"], c["is_demo"],
+                ])
+            self._send_text(buf.getvalue(), "text/csv; charset=utf-8", filename="lifeline_graph_companies.csv")
+            return
+
+        if path == "/api/export/report.json" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+            scoped_cid = user["entity_id"] if user["role"] == "company" else None
+            comp_map = {c["id"]: c for c in companies}
+            report = {
+                "generated_at": utc_now(),
+                "platform": "LIFELINE GRAPH",
+                "disclaimer": "Contains sample demonstration records clearly flagged with is_demo=true.",
+                "vulnerability": compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=scoped_cid),
+                "supplier_criticality": sorted(
+                    [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers],
+                    key=lambda x: -x["criticality_score"],
+                ),
+                "counts": {"companies": len(companies), "suppliers": len(suppliers), "relationships": len(relationships), "disruptions": len(disruptions), "enquiries": len(enquiries)},
+            }
+            self._send_text(json.dumps(report, indent=2), "application/json; charset=utf-8", filename="lifeline_graph_resilience_report.json")
+            return
+
+        self._send_json({"error": f"Endpoint not found: {method} {path}"}, 404)
+
+    def _build_disruption_report(self, dis, comp_map, sup_map, relationships, all_suppliers, all_disruptions):
+        comp = comp_map[dis["company_id"]]
+        sup = sup_map[dis["supplier_id"]]
+        primary_mat = dis["affected_materials"][0] if dis["affected_materials"] else (sup["products"][0] if sup["products"] else "Unknown")
+        rel = next((r for r in relationships if r["company_id"] == comp["id"] and r["supplier_id"] == sup["id"] and r["material_name"] == primary_mat), None)
+        req_qty = float(rel["supply_quantity_monthly"]) if rel else float((comp["monthly_requirements"].get(primary_mat) or {}).get("qty") or 100.0)
+        unit = rel["unit"] if rel else (comp["monthly_requirements"].get(primary_mat) or {}).get("unit", sup.get("capacity_unit", "tons/mo"))
+
+        crit = compute_supplier_criticality(sup, relationships, all_suppliers, comp_map)
+        vuln = compute_vulnerability_report(list(comp_map.values()), all_suppliers, relationships, all_disruptions, company_id=comp["id"])
+        alts = find_alternative_suppliers(comp, primary_mat, req_qty, all_suppliers, exclude_supplier_ids={sup["id"]})
+
+        active_alts = [a for a in alts if a["supplier"]["operational_status"] == "active"]
+        top_alt = active_alts[0] if active_alts else (alts[0] if alts else None)
+        if top_alt and top_alt["match_score"] >= 78:
+            next_action = f"Send urgent replacement enquiry to {top_alt['name']} ({top_alt['distance_km']} km away, {top_alt['match_score']}% match score) to bridge {req_qty:g} {unit}."
+        elif top_alt:
+            next_action = f"Split volume across top {min(2, len(active_alts))} regional suppliers starting with {top_alt['name']} and verify technical specifications."
+        else:
+            next_action = "No fully active alternative found in registry. Initiate emergency RFP onboarding via Admin Portal."
+
+        enriched_dis = self._enrich_disruption(dis, comp_map, sup_map, relationships, all_suppliers)
+        other_affected = [
+            {"company_id": r["company_id"], "company_name": comp_map[r["company_id"]]["name"], "material_name": r["material_name"], "dependency_pct": r["dependency_pct"]}
+            for r in relationships if r["supplier_id"] == sup["id"] and r["company_id"] != comp["id"] and r["company_id"] in comp_map
+        ]
+
+        return {
+            "disruption": enriched_dis,
+            "failed_supplier": sup,
+            "affected_company": comp,
+            "affected_material": primary_mat,
+            "affected_materials": dis["affected_materials"],
+            "required_qty": req_qty,
+            "unit": unit,
+            "other_affected_companies": other_affected,
+            "criticality": crit,
+            "vulnerability": vuln,
+            "alternatives": alts,
+            "recommended_next_action": next_action,
+            "recovery_steps": [
+                {"step": 1, "label": "Disruption Reported", "done": True},
+                {"step": 2, "label": "Impact & Criticality Analyzed", "done": True},
+                {"step": 3, "label": "Alternatives Matched", "done": len(alts) > 0},
+                {"step": 4, "label": "Enquiry Sent", "done": dis["status"] in ("enquiry_sent", "recovering", "resolved")},
+                {"step": 5, "label": "Supplier Response / Recovery", "done": dis["status"] in ("recovering", "resolved")},
+                {"step": 6, "label": "Supply Restored", "done": dis["status"] == "resolved"},
+            ],
+        }
+
+
+def run_server():
+    init_db()
+    conn = get_conn()
+    try:
+        seed_expansion(conn)
+    finally:
+        conn.close()
+    server = ThreadingHTTPServer((HOST, PORT), LifelineHandler)
+    print(f"""
+============================================================
+  LIFELINE GRAPH — Supply Chain Resilience Platform
+  Listening on:      http://{HOST}:{PORT}
+  Passwordless Demo: {'ENABLED (ALLOW_DEMO_LOGIN=true)' if ALLOW_DEMO_LOGIN else 'DISABLED (Strict auth enforced)'}
+  CORS Origin:       {ALLOWED_ORIGIN}
+============================================================
+""")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down LIFELINE GRAPH server.")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    run_server()

@@ -1,0 +1,24 @@
+services:
+  lifeline-graph:
+    build: .
+    container_name: lifeline-graph
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8080
+      - LIFELINE_DB_PATH=/data/lifeline_graph.db
+      - ALLOW_DEMO_LOGIN=${ALLOW_DEMO_LOGIN:-false}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-*}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@lifelinegraph.demo}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - APEX_PASSWORD=${APEX_PASSWORD:-}
+      - MERIDIAN_PASSWORD=${MERIDIAN_PASSWORD:-}
+      - BHARAT_PASSWORD=${BHARAT_PASSWORD:-}
+      - HELIOS_PASSWORD=${HELIOS_PASSWORD:-}
+    volumes:
+      - lifeline_data:/data
+
+volumes:
+  lifeline_data:
