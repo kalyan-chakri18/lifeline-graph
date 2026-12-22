@@ -331,27 +331,11 @@ window.LG_APP = (function () {
   }
 
   /* ---------------- RENDER SHELL ---------------- */
-  async function initHeroLiveMap() {
-    try {
-      const preview = await LG_API.get('/api/public/network-preview');
-      const tryDraw = (tries = 0) => {
-        if (!document.getElementById('hero-live-map')) return;
-        if (typeof window.L !== 'undefined' || tries >= 8) {
-          LG_MAP.renderHeroMap('hero-live-map', preview);
-        } else {
-          setTimeout(() => tryDraw(tries + 1), 220);
-        }
-      };
-      tryDraw();
-    } catch {}
-  }
-
   function render() {
     const root = document.getElementById('root');
     if (state.view === 'landing' || !state.user) {
       root.innerHTML = LG_VIEWS.landing();
       if (window.LG_CHATBOT) LG_CHATBOT.hide();
-      initHeroLiveMap();
       return;
     }
 

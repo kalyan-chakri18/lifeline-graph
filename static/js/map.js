@@ -166,7 +166,7 @@ window.LG_MAP = (function () {
       worldCopyJump: true,
     }).setView([20.5, 65.0], 3);
 
-    const cfg = TILE_LAYERS[opts.layer || 'dark'];
+    const cfg = TILE_LAYERS[opts.layer || 'osm'];
     const tileLayer = L.tileLayer(cfg.url, cfg.opts).addTo(map);
     const bounds = [];
 
@@ -326,7 +326,7 @@ window.LG_MAP = (function () {
       suppliers: suppliers.length,
       corridors: corridorCount,
       disrupted: disruptedIds.size,
-    }, opts.layer || 'dark', false);
+    }, opts.layer || 'osm', false);
     setTimeout(() => map.invalidateSize(), 150);
   }
 
