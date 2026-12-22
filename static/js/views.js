@@ -65,9 +65,16 @@ window.LG_VIEWS = (function () {
               <button class="btn btn-ghost-light btn-lg" onclick="window.LG_APP.openAuthModal('register')">${LG_ICONS('building', 18)} Register Your Company</button>
             </div>
             <div class="hero-metrics">
-              <div class="hero-metric"><strong>8-Factor</strong><span>Matching Intelligence</span></div>
-              <div class="hero-metric"><strong>3 Portals</strong><span>Admin · Company · Supplier</span></div>
-              <div class="hero-metric"><strong>11-Step</strong><span>Failure → Recovery Flow</span></div>
+              <div class="hero-metric"><strong>57+</strong><span>Manufacturing Companies</span></div>
+              <div class="hero-metric"><strong>69+</strong><span>Global Suppliers</span></div>
+              <div class="hero-metric"><strong>8-Factor</strong><span>AI Match Engine</span></div>
+              <div class="hero-metric"><strong>11-Step</strong><span>Recovery Flow</span></div>
+            </div>
+            <div class="trust-strip">
+              <span class="trust-pill">${LG_ICONS('shield-check', 13)} PBKDF2-SHA256 Auth</span>
+              <span class="trust-pill">${LG_ICONS('users', 13)} Strict Role Isolation</span>
+              <span class="trust-pill">${LG_ICONS('sparkles', 13)} Grounded AI Analyst</span>
+              <span class="trust-pill">${LG_ICONS('map', 13)} Live Geo Intelligence</span>
             </div>
           </div>
 
@@ -103,6 +110,7 @@ window.LG_VIEWS = (function () {
                 <text x="95" y="218" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="600">Manufacturer</text>
               </g>
               <g>
+                <circle cx="245" cy="88" r="28" fill="none" stroke="#ef4444" stroke-width="2" class="pulse-ring"/>
                 <circle cx="245" cy="88" r="27" fill="#dc2626" stroke="#fecaca" stroke-width="2.5"/>
                 <text x="245" y="86" text-anchor="middle" fill="#fff" font-size="12" font-weight="800">!</text>
                 <text x="245" y="100" text-anchor="middle" fill="#fee2e2" font-size="8" font-weight="700">FAILED</text>
@@ -119,6 +127,7 @@ window.LG_VIEWS = (function () {
                 <text x="245" y="289" text-anchor="middle" fill="#cbd5e1" font-size="9.5">VoltCore Semi</text>
               </g>
               <g>
+                <circle cx="390" cy="120" r="30" fill="none" stroke="#34d399" stroke-width="2" class="pulse-ring"/>
                 <circle cx="390" cy="120" r="29" fill="#059669" stroke="#a7f3d0" stroke-width="3"/>
                 <text x="390" y="118" text-anchor="middle" fill="#fff" font-size="9.5" font-weight="800">ALT #1</text>
                 <text x="390" y="131" text-anchor="middle" fill="#d1fae5" font-size="8" font-weight="700">READY</text>

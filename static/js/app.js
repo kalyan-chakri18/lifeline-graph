@@ -331,8 +331,29 @@ window.LG_APP = (function () {
       viewHtml = `<div class="alert alert-red">Render error: ${esc(e.message)}</div>`;
     }
 
+    const bottomNavItems = state.user.role === 'supplier'
+      ? [
+          { id: 'overview', label: 'Home', icon: 'layout' },
+          { id: 'companies', label: 'Companies', icon: 'building' },
+          { id: 'suppliers', label: 'Suppliers', icon: 'factory' },
+          { id: 'map', label: 'Map', icon: 'map' },
+        ]
+      : [
+          { id: 'overview', label: 'Home', icon: 'layout' },
+          { id: 'suppliers', label: 'Suppliers', icon: 'factory' },
+          { id: 'alternatives', label: 'Match', icon: 'sparkles' },
+          { id: 'ai_analyst', label: 'AI Analyst', icon: 'shield-check' },
+        ];
+    const bottomNavHtml = `
+      <nav class="mobile-bottom-nav" aria-label="Mobile quick navigation">
+        ${bottomNavItems.map((b) => `<button class="${state.view === b.id ? 'active' : ''}" onclick="window.LG_APP.navigate('${b.id}')">${LG_ICONS(b.icon, 18)}<span>${b.label}</span></button>`).join('')}
+        <button onclick="window.LG_APP.toggleSidebar()">${LG_ICONS('menu', 18)}<span>Menu</span></button>
+      </nav>
+    `;
+
     root.innerHTML = `
       <div class="app-shell">
+        <div class="sidebar-backdrop ${state.sidebarOpen ? 'show' : ''}" onclick="window.LG_APP.toggleSidebar()"></div>
         <aside class="sidebar ${state.sidebarOpen ? 'open' : ''}">
           <div class="sidebar-brand" onclick="window.LG_APP.navigate('landing')" style="cursor:pointer;">
             <div class="brand-logo" style="width:34px;height:34px;">${LG_ICONS('network', 18)}</div>
@@ -371,6 +392,7 @@ window.LG_APP = (function () {
           </div>
           <main class="page-content">${viewHtml}</main>
         </div>
+        ${bottomNavHtml}
       </div>
     `;
     if (window.LG_CHATBOT) {
