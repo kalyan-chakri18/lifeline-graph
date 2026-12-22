@@ -1072,6 +1072,24 @@ window.LG_VIEWS = (function () {
           </div>
 
           <div class="card">
+            <div class="card-header"><span class="card-title">${LG_ICONS('users', 16)} User &amp; Access Management (${(data.adminUsers || []).length})</span></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Linked Entity</th><th>Action</th></tr></thead>
+                <tbody>
+                  ${(data.adminUsers || []).map((u) => `<tr>
+                    <td class="mono">${esc(u.email)}</td>
+                    <td><strong>${esc(u.full_name)}</strong>${u.is_demo ? ' <span class="badge badge-slate" style="font-size:9px;">DEMO</span>' : ''}</td>
+                    <td><span class="badge badge-blue">${esc(u.role)}</span></td>
+                    <td class="mono text-xs">${esc(u.entity_id || 'System')}</td>
+                    <td><button class="btn btn-outline btn-sm" onclick="window.LG_APP.openAdminResetPwModal('${esc(u.id)}','${esc(u.email)}')">Reset Password</button></td>
+                  </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
             <div class="card-header"><span class="card-title">${LG_ICONS('alert-triangle', 16)} Data Quality — Detected Duplicate Candidates (${dupes.length})</span></div>
             <div class="table-wrap">
               <table class="data-table">

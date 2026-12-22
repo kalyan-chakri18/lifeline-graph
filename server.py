@@ -8,15 +8,19 @@ Default port: 8080
 """
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import mimetypes
 import os
 import re
 import secrets
+import smtplib
 import sys
 import traceback
 from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urlparse
@@ -47,13 +51,60 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 PORT = int(os.environ.get("PORT") or (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8080))
 HOST = os.environ.get("HOST", "0.0.0.0")
 ALLOW_DEMO_LOGIN = os.environ.get("ALLOW_DEMO_LOGIN", "false").lower() in ("1", "true", "yes")
+ALLOW_DEV_RESET_PREVIEW = os.environ.get("ALLOW_DEV_RESET_PREVIEW", "false").lower() in ("1", "true", "yes")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGINS", "*")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# Simple in-memory login brute-force protection: (ip, email) -> (count, unlock_ts)
+# Simple in-memory rate limiters
 import time as _time
 _LOGIN_FAILS: Dict[str, Any] = {}
+_RESET_REQS: Dict[str, List[float]] = {}
 _MAX_LOGIN_FAILS = 5
 _LOCKOUT_SECONDS = 60
+_MAX_RESET_PER_WINDOW = 3
+_RESET_WINDOW_SECONDS = 600
+
+
+def _hash_reset_token(token: str) -> str:
+    return hashlib.sha256(token.strip().upper().encode("utf-8")).hexdigest()
+
+
+def _check_reset_rate_limit(ip: str, email: str) -> Optional[int]:
+    key = f"{ip}:{email}"
+    now = _time.time()
+    hits = [t for t in _RESET_REQS.get(key, []) if now - t < _RESET_WINDOW_SECONDS]
+    _RESET_REQS[key] = hits
+    if len(hits) >= _MAX_RESET_PER_WINDOW:
+        return max(1, int(_RESET_WINDOW_SECONDS - (now - hits[0])))
+    hits.append(now)
+    return None
+
+
+def _send_reset_email(to_email: str, full_name: str, reset_code: str) -> bool:
+    host = (os.environ.get("SMTP_HOST") or "").strip()
+    user = (os.environ.get("SMTP_USER") or "").strip()
+    pw = os.environ.get("SMTP_PASS") or ""
+    if not host:
+        return False
+    port = int(os.environ.get("SMTP_PORT") or 587)
+    sender = (os.environ.get("SMTP_FROM") or user or "no-reply@lifelinegraph.app").strip()
+    msg = EmailMessage()
+    msg["Subject"] = "LIFELINE GRAPH — Password Reset Code"
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hello {full_name},\n\n"
+        f"Your one-time password reset code is: {reset_code}\n\n"
+        f"This code expires in 15 minutes and can be used once.\n"
+        f"If you did not request a reset, you can safely ignore this email.\n\n"
+        f"— LIFELINE GRAPH Security"
+    )
+    with smtplib.SMTP(host, port, timeout=10) as smtp:
+        smtp.starttls()
+        if user and pw:
+            smtp.login(user, pw)
+        smtp.send_message(msg)
+    return True
 
 
 def _check_rate_limit(ip: str, email: str) -> Optional[int]:
@@ -393,6 +444,9 @@ class LifelineHandler(BaseHTTPRequestHandler):
             if not email or not password:
                 self._send_json({"error": "Email and password are required."}, 400)
                 return
+            if not EMAIL_RE.match(email):
+                self._send_json({"error": "Please enter a valid email address (e.g. name@company.com)."}, 400)
+                return
             wait_s = _check_rate_limit(client_ip, email)
             if wait_s:
                 self._send_json({"error": f"Too many failed sign-in attempts. Please wait {wait_s} seconds and try again."}, 429)
@@ -401,10 +455,13 @@ class LifelineHandler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
             if not row or not verify_password(password, row["password_hash"]):
                 _record_login_fail(client_ip, email)
-                self._send_json({"error": "Invalid email or password."}, 401)
+                self._send_json({"error": "Invalid email or password. Use 'Forgot password?' below to reset your credentials."}, 401)
                 return
             if expected_role and row["role"] != expected_role:
-                self._send_json({"error": f"This account is registered as '{row['role']}', not '{expected_role}'. Please sign in through the {row['role'].title()} Portal."}, 403)
+                self._send_json({
+                    "error": f"This account is registered under the '{row['role'].title()}' role, not '{expected_role.title()}'. Please sign in via the {row['role'].title()} Portal.",
+                    "actual_role": row["role"],
+                }, 403)
                 return
 
             _clear_login_fails(client_ip, email)
@@ -449,6 +506,131 @@ class LifelineHandler(BaseHTTPRequestHandler):
             self._send_json({"token": token, "user": user})
             return
 
+        if path == "/api/auth/forgot-password" and method == "POST":
+            body = self._read_json()
+            email = (body.get("email") or "").strip().lower()
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if not email or not EMAIL_RE.match(email):
+                self._send_json({"error": "Please enter a valid email address."}, 400)
+                return
+            wait_s = _check_reset_rate_limit(client_ip, email)
+            if wait_s:
+                self._send_json({"error": f"Too many reset requests. Please wait {wait_s} seconds before trying again."}, 429)
+                return
+
+            # Prune expired reset tokens cleanly
+            now = utc_now()
+            conn.execute("DELETE FROM password_reset_tokens WHERE expires_at < ? OR used = 1", (now,))
+            row = conn.execute("SELECT id, email, full_name, role FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            is_local_direct = client_ip in ("127.0.0.1", "::1") and not self.headers.get("X-Forwarded-For")
+            resp_payload: Dict[str, Any] = {
+                "ok": True,
+                "message": "If an account exists for that email, a one-time password reset code (valid 15 minutes) has been issued.",
+            }
+            if row:
+                # Invalidate any earlier unused tokens for this user
+                conn.execute("UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0", (row["id"],))
+                raw_code = f"{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+                token_hash = _hash_reset_token(raw_code)
+                expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+                rid = gen_id("RST")
+                conn.execute(
+                    "INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used, requested_ip, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (rid, row["id"], token_hash, expires, 0, client_ip, now),
+                )
+                sent_email = False
+                try:
+                    sent_email = _send_reset_email(row["email"], row["full_name"], raw_code)
+                except Exception as mail_err:
+                    print(f"[LIFELINE] SMTP send error: {mail_err}")
+                log_audit(conn, None, "FORGOT_PASSWORD_REQUEST", "user", row["id"], f"Reset token issued (email_sent={sent_email}) from {client_ip}.")
+                conn.commit()
+                if sent_email:
+                    resp_payload["delivery"] = "email"
+                elif ALLOW_DEV_RESET_PREVIEW or is_local_direct:
+                    resp_payload["delivery"] = "local_preview"
+                    resp_payload["dev_preview_code"] = raw_code
+                    resp_payload["message"] = "SMTP is not configured on this local server. Use the one-time reset code below (expires in 15 minutes)."
+                else:
+                    resp_payload["delivery"] = "admin_assisted"
+                    resp_payload["message"] = "Email delivery (SMTP) is not configured on this server. A reset request has been logged — please ask your Organization Administrator to reset your password under Settings → User & Access Management."
+            else:
+                conn.commit()
+            self._send_json(resp_payload)
+            return
+
+        if path == "/api/auth/reset-password" and method == "POST":
+            body = self._read_json()
+            email = (body.get("email") or "").strip().lower()
+            code = (body.get("token") or body.get("code") or "").strip().upper()
+            new_pw = body.get("new_password") or ""
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if not email or not EMAIL_RE.match(email):
+                self._send_json({"error": "Please enter a valid email address."}, 400)
+                return
+            if not code:
+                self._send_json({"error": "Reset code is required."}, 400)
+                return
+            if len(new_pw) < 8:
+                self._send_json({"error": "New password must be at least 8 characters long."}, 400)
+                return
+            user_row = conn.execute("SELECT id, email, full_name, role FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            if not user_row:
+                self._send_json({"error": "Invalid or expired reset code."}, 400)
+                return
+            tok_row = conn.execute(
+                "SELECT * FROM password_reset_tokens WHERE user_id = ? AND used = 0 ORDER BY created_at DESC LIMIT 1",
+                (user_row["id"],),
+            ).fetchone()
+            if not tok_row or tok_row["expires_at"] < utc_now():
+                self._send_json({"error": "Reset code is invalid or expired. Please request a new code."}, 400)
+                return
+            if not hmac.compare_digest(_hash_reset_token(code), tok_row["token_hash"]):
+                self._send_json({"error": "Reset code is incorrect. Please check and try again."}, 400)
+                return
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pw), user_row["id"]))
+            conn.execute("UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?", (user_row["id"],))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_row["id"],))
+            _clear_login_fails(client_ip, email)
+            log_audit(conn, {"id": user_row["id"], "full_name": user_row["full_name"], "role": user_row["role"]}, "RESET_PASSWORD", "user", user_row["id"], "Password reset completed via one-time token; all sessions revoked.")
+            conn.commit()
+            self._send_json({"ok": True, "message": "Password reset successfully! Please sign in with your new password."})
+            return
+
+        if path == "/api/admin/users" and method == "GET":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rows = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, email, full_name, role, entity_id, is_demo, created_at FROM users ORDER BY role, email"
+                ).fetchall()
+            ]
+            self._send_json({"users": rows})
+            return
+
+        if path == "/api/admin/reset-user-password" and method == "POST":
+            admin = self._require_auth(conn, ["admin"])
+            if not admin:
+                return
+            body = self._read_json()
+            target_uid = (body.get("user_id") or "").strip()
+            new_pw = body.get("new_password") or ""
+            if not target_uid or len(new_pw) < 8:
+                self._send_json({"error": "user_id and new_password (min 8 characters) are required."}, 400)
+                return
+            trow = conn.execute("SELECT id, email FROM users WHERE id = ?", (target_uid,)).fetchone()
+            if not trow:
+                self._send_json({"error": "User account not found."}, 404)
+                return
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pw), target_uid))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_uid,))
+            conn.execute("UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?", (target_uid,))
+            log_audit(conn, admin, "ADMIN_RESET_PASSWORD", "user", target_uid, f"Administrator reset password for {trow['email']}; active sessions revoked.")
+            conn.commit()
+            self._send_json({"ok": True, "message": f"Password updated for {trow['email']}. All previous sessions revoked."})
+            return
+
         if path == "/api/auth/change-password" and method == "POST":
             user = self._require_auth(conn)
             if not user:
@@ -482,8 +664,8 @@ class LifelineHandler(BaseHTTPRequestHandler):
             if role not in ("company", "supplier"):
                 self._send_json({"error": "Public registration is allowed for company or supplier roles only."}, 400)
                 return
-            if not email or "@" not in email or not password or len(password) < 8 or not full_name:
-                self._send_json({"error": "Full name, valid email, and password (min 8 characters) are required."}, 400)
+            if not email or not EMAIL_RE.match(email) or not password or len(password) < 8 or not full_name:
+                self._send_json({"error": "Full name, valid email address, and password (min 8 characters) are required."}, 400)
                 return
             if conn.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email,)).fetchone():
                 self._send_json({"error": "An account with this email already exists."}, 409)

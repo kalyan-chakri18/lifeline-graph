@@ -9,6 +9,8 @@ services:
         value: 0.0.0.0
       - key: ALLOW_DEMO_LOGIN
         value: "false"
+      - key: ALLOW_DEV_RESET_PREVIEW
+        value: "false"
       - key: LIFELINE_DB_PATH
         value: /data/lifeline_graph.db
       - key: ADMIN_EMAIL

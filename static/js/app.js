@@ -49,6 +49,7 @@ window.LG_APP = (function () {
       passports: [],
       capacityOffers: [],
       commandCenter: null,
+      adminUsers: [],
     },
     depType: 'supplier',
     depId: '',
@@ -245,6 +246,7 @@ window.LG_APP = (function () {
         state.cache.relationships = (await LG_API.get('/api/relationships')).relationships;
         state.cache.companies = (await LG_API.get('/api/companies')).companies;
         state.cache.suppliers = (await LG_API.get('/api/suppliers')).suppliers;
+        state.cache.adminUsers = (await LG_API.get('/api/admin/users')).users || [];
       }
       if (state.user.role === 'supplier') {
         state.cache.mySupplier = (await LG_API.get(`/api/suppliers/${state.user.entity_id || 'SUP-006'}`)).supplier;
@@ -1016,21 +1018,78 @@ window.LG_APP = (function () {
     openModal('Alternative Supplier Matching Methodology', body, `<button class="btn btn-primary" onclick="window.LG_APP.closeModal()">Got It</button>`);
   }
 
-  /* ---------------- AUTH MODAL (STRICT CREDENTIAL LOGIN, ROLE-LOCKED) ---------------- */
+  /* ---------------- AUTH MODAL (LOGIN, FORGOT PASSWORD, RESET, REGISTER) ---------------- */
+  let lastAuthEmail = '';
+  try { lastAuthEmail = localStorage.getItem('lg_last_email') || ''; } catch {}
+  let resetState = { email: '', message: '', devCode: '' };
+
+  function setAuthAlert(msg, type = 'red', extraHtml = '') {
+    const box = document.getElementById('auth-inline-alert');
+    if (!box) return;
+    if (!msg) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="alert alert-${type} text-xs" style="padding:9px 12px;margin-bottom:4px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><span>${msg}</span>${extraHtml}</div>`;
+  }
+
+  function togglePwVisibility(inputId, btn) {
+    const inp = document.getElementById(inputId);
+    if (!inp) return;
+    const isPw = inp.type === 'password';
+    inp.type = isPw ? 'text' : 'password';
+    if (btn) btn.textContent = isPw ? 'Hide' : 'Show';
+  }
+
   function openAuthModal(tab = 'login', expectedRole = '') {
     const roleLabel = expectedRole ? ` — ${expectedRole.charAt(0).toUpperCase() + expectedRole.slice(1)} Portal` : '';
+    const title = tab === 'login' ? `Sign In to LIFELINE GRAPH${roleLabel}`
+      : tab === 'forgot' ? 'Reset Your Password'
+      : 'Register Your Organization';
     const body = `
       <div class="tabs" style="margin:-20px -22px 16px;">
         <button class="tab ${tab === 'login' ? 'active' : ''}" onclick="window.LG_APP.openAuthModal('login', '${esc(expectedRole)}')">Sign In</button>
-        <button class="tab ${tab === 'register' ? 'active' : ''}" onclick="window.LG_APP.openAuthModal('register')">Register Company / Supplier</button>
+        <button class="tab ${tab === 'forgot' ? 'active' : ''}" onclick="window.LG_APP.openAuthModal('forgot', '${esc(expectedRole)}')">Forgot Password</button>
+        <button class="tab ${tab === 'register' ? 'active' : ''}" onclick="window.LG_APP.openAuthModal('register')">Register</button>
       </div>
+      <div id="auth-inline-alert"></div>
       ${tab === 'login' ? `
         <form id="login-form" class="stack" style="gap:12px;" onsubmit="window.LG_APP.submitLogin(event, '${esc(expectedRole)}')">
-          <div class="field"><label>Account Email</label><input class="input" type="email" name="email" placeholder="you@organization.com" required autocomplete="username" /></div>
-          <div class="field"><label>Password</label><input class="input" type="password" name="password" placeholder="Enter your password" required autocomplete="current-password" /></div>
-          ${expectedRole ? `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Restricted sign-in: only <strong>${esc(expectedRole.toUpperCase())}</strong> accounts can enter this portal.</span></div>` : `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Sign in with your own registered email and password. Passwords are PBKDF2-HMAC-SHA256 hashed and sessions are role-isolated.</span></div>`}
+          <div class="field"><label>Account Email</label><input class="input" type="email" name="email" value="${esc(lastAuthEmail)}" placeholder="you@organization.com" required autocomplete="username" /></div>
+          <div class="field">
+            <div class="row-between" style="margin-bottom:4px;">
+              <label style="margin:0;">Password</label>
+              <button type="button" class="btn btn-ghost btn-sm" style="padding:0 4px;font-size:11px;color:var(--accent);" onclick="window.LG_APP.openAuthModal('forgot', '${esc(expectedRole)}')">Forgot password?</button>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <input class="input" id="login-pw" type="password" name="password" placeholder="Enter your password" required autocomplete="current-password" style="flex:1;" />
+              <button type="button" class="btn btn-outline btn-sm" onclick="window.LG_APP.togglePwVisibility('login-pw', this)">Show</button>
+            </div>
+          </div>
+          ${expectedRole ? `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Portal scope: <strong>${esc(expectedRole.toUpperCase())}</strong> accounts only.</span></div>` : `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Enter your registered email and password. Sessions are PBKDF2-SHA256 authenticated and role-isolated.</span></div>`}
           <button class="btn btn-primary" type="submit">Sign In${roleLabel}</button>
         </form>
+      ` : tab === 'forgot' ? `
+        <div class="stack" style="gap:14px;">
+          <form class="stack" style="gap:10px;" onsubmit="window.LG_APP.submitForgotPassword(event)">
+            <div class="field"><label>Step 1 — Account Email</label><input class="input" type="email" name="email" value="${esc(resetState.email || lastAuthEmail)}" placeholder="you@organization.com" required autocomplete="username" /></div>
+            <button class="btn btn-outline" type="submit">Request One-Time Reset Code</button>
+          </form>
+          ${resetState.message ? `
+            <div class="alert alert-blue text-xs" style="padding:10px 12px;">
+              <div>${esc(resetState.message)}${resetState.devCode ? `<div style="margin-top:6px;"><strong>Local Preview Code:</strong> <code class="inline-code" style="font-size:13px;color:#34D399;user-select:all;">${esc(resetState.devCode)}</code></div>` : ''}</div>
+            </div>
+          ` : ''}
+          <form class="stack" style="gap:10px;padding-top:10px;border-top:1px solid var(--border-subtle);" onsubmit="window.LG_APP.submitResetPassword(event)">
+            <input type="hidden" name="email" value="${esc(resetState.email || lastAuthEmail)}" />
+            <div class="field"><label>Step 2 — Reset Code (15 min expiry)</label><input class="input mono" name="token" value="${esc(resetState.devCode || '')}" placeholder="e.g. A1B2-C3D4" required /></div>
+            <div class="field">
+              <label>New Password (min 8 chars)</label>
+              <div style="display:flex;gap:6px;">
+                <input class="input" id="reset-pw" type="password" name="new_password" minlength="8" placeholder="Create a strong password" required autocomplete="new-password" style="flex:1;" />
+                <button type="button" class="btn btn-outline btn-sm" onclick="window.LG_APP.togglePwVisibility('reset-pw', this)">Show</button>
+              </div>
+            </div>
+            <button class="btn btn-success" type="submit">Reset Password &amp; Revoke Old Sessions</button>
+          </form>
+        </div>
       ` : `
         <form id="reg-form" class="grid-2" style="gap:12px;" onsubmit="window.LG_APP.submitRegister(event)">
           <div class="field"><label>Account Type</label><select class="select" name="role"><option value="company">Manufacturing Company</option><option value="supplier">Supplier</option></select></div>
@@ -1038,31 +1097,107 @@ window.LG_APP = (function () {
           <div class="field"><label>Organization Name *</label><input class="input" name="org_name" required /></div>
           <div class="field"><label>Industry</label><input class="input" name="industry" value="Manufacturing" /></div>
           <div class="field"><label>Email *</label><input class="input" type="email" name="email" required autocomplete="username" /></div>
-          <div class="field"><label>Password (min 8 chars) *</label><input class="input" type="password" name="password" minlength="8" required autocomplete="new-password" /></div>
+          <div class="field">
+            <label>Password (min 8 chars) *</label>
+            <div style="display:flex;gap:6px;">
+              <input class="input" id="reg-pw" type="password" name="password" minlength="8" required autocomplete="new-password" style="flex:1;" />
+              <button type="button" class="btn btn-outline btn-sm" onclick="window.LG_APP.togglePwVisibility('reg-pw', this)">Show</button>
+            </div>
+          </div>
           <div class="field"><label>Location</label><input class="input" name="location" value="Pune, India" /></div>
           <div class="field"><label>Materials / Products</label><input class="input" name="required_materials" placeholder="Comma separated" /></div>
-          <button class="btn btn-success" type="submit" style="grid-column:1 / -1;">Create Account & Enter Portal</button>
+          <button class="btn btn-success" type="submit" style="grid-column:1 / -1;">Create Account &amp; Enter Portal</button>
         </form>
       `}
     `;
-    openModal(tab === 'login' ? `Sign In to LIFELINE GRAPH${roleLabel}` : 'Register Your Organization', body);
+    openModal(title, body);
   }
 
   async function submitLogin(ev, expectedRole = '') {
     ev.preventDefault();
     const fd = new FormData(ev.target);
+    const email = String(fd.get('email') || '').trim().toLowerCase();
+    const password = String(fd.get('password') || '');
+    setAuthAlert('');
     try {
-      const payload = { email: fd.get('email'), password: fd.get('password') };
+      const payload = { email, password };
       if (expectedRole) payload.expected_role = expectedRole;
-      const res = await LG_API.post('/api/auth/login', payload);
-      LG_API.setToken(res.token);
-      state.user = res.user;
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const switchBtn = data.actual_role
+          ? `<button type="button" class="btn btn-outline btn-sm" onclick="window.LG_APP.openAuthModal('login', '${esc(data.actual_role)}')">Open ${esc(data.actual_role.charAt(0).toUpperCase() + data.actual_role.slice(1))} Sign In</button>`
+          : '';
+        setAuthAlert(esc(data.error || 'Sign-in failed.'), 'red', switchBtn);
+        return;
+      }
+      lastAuthEmail = email;
+      try { localStorage.setItem('lg_last_email', email); } catch {}
+      LG_API.setToken(data.token);
+      state.user = data.user;
       closeModal();
       state.view = 'overview';
       state.cache.disruptionReport = null;
       await loadViewData('overview');
       render();
-      toast(`Welcome back, ${res.user.full_name}`, 'success');
+      toast(`Welcome back, ${data.user.full_name}`, 'success');
+    } catch (e) { setAuthAlert(esc(e.message), 'red'); }
+  }
+
+  async function submitForgotPassword(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const email = String(fd.get('email') || '').trim().toLowerCase();
+    setAuthAlert('');
+    try {
+      const res = await LG_API.post('/api/auth/forgot-password', { email });
+      resetState = { email, message: res.message, devCode: res.dev_preview_code || '' };
+      lastAuthEmail = email;
+      openAuthModal('forgot');
+    } catch (e) { setAuthAlert(esc(e.message), 'red'); }
+  }
+
+  async function submitResetPassword(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const email = String(fd.get('email') || resetState.email || lastAuthEmail).trim().toLowerCase();
+    const token = String(fd.get('token') || '').trim();
+    const new_password = String(fd.get('new_password') || '');
+    setAuthAlert('');
+    try {
+      const res = await LG_API.post('/api/auth/reset-password', { email, token, new_password });
+      resetState = { email: '', message: '', devCode: '' };
+      lastAuthEmail = email;
+      openAuthModal('login');
+      setAuthAlert(esc(res.message || 'Password reset complete! Please sign in.'), 'green');
+    } catch (e) { setAuthAlert(esc(e.message), 'red'); }
+  }
+
+  function openAdminResetPwModal(uid, email) {
+    const body = `
+      <form id="admin-rst-form" class="stack" style="gap:12px;" onsubmit="window.LG_APP.submitAdminResetPw(event, '${esc(uid)}')">
+        <div class="alert alert-amber text-xs"><span>Resetting password for <strong>${esc(email)}</strong> will immediately revoke all active sessions for that account.</span></div>
+        <div class="field">
+          <label>New Temporary Password (min 8 chars)</label>
+          <div style="display:flex;gap:6px;">
+            <input class="input" id="admin-rst-pw" type="password" name="new_password" minlength="8" required style="flex:1;" />
+            <button type="button" class="btn btn-outline btn-sm" onclick="window.LG_APP.togglePwVisibility('admin-rst-pw', this)">Show</button>
+          </div>
+        </div>
+      </form>
+    `;
+    openModal('Admin Password Reset', body, `<button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Cancel</button><button class="btn btn-danger" type="submit" form="admin-rst-form">Reset Password</button>`);
+  }
+  async function submitAdminResetPw(ev, uid) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      const res = await LG_API.post('/api/admin/reset-user-password', { user_id: uid, new_password: fd.get('new_password') });
+      closeModal(); toast(res.message || 'Password reset.', 'success');
     } catch (e) { toast(e.message, 'error'); }
   }
 
@@ -1091,8 +1226,11 @@ window.LG_APP = (function () {
     const fd = new FormData(ev.target);
     const data = Object.fromEntries(fd.entries());
     data.products = data.required_materials;
+    setAuthAlert('');
     try {
       const res = await LG_API.post('/api/auth/register', data);
+      lastAuthEmail = String(data.email || '').trim().toLowerCase();
+      try { localStorage.setItem('lg_last_email', lastAuthEmail); } catch {}
       LG_API.setToken(res.token);
       state.user = res.user;
       closeModal();
@@ -1100,7 +1238,7 @@ window.LG_APP = (function () {
       await loadViewData('overview');
       render();
       toast('Account registered! Organization is marked Pending Verification for admin review.', 'success');
-    } catch (e) { toast(e.message, 'error'); }
+    } catch (e) { setAuthAlert(esc(e.message), 'red'); }
   }
 
   /* ---------------- ENTERPRISE ACTIONS: DEPENDENCY, SIMULATOR, PASSPORT, EVIDENCE, CAPACITY, COMMAND CENTER ---------------- */
@@ -1301,5 +1439,6 @@ window.LG_APP = (function () {
     createPassport, openCreatePassportModal, submitCreatePassport, openUpdatePassportModal, submitUpdatePassport,
     openPublishCapacityModal, submitPublishCapacity, deleteCapacityOffer,
     openAddTaskModal, submitAddTask, updateTaskStatus, verifyEvidence,
+    togglePwVisibility, submitForgotPassword, submitResetPassword, openAdminResetPwModal, submitAdminResetPw,
   };
 })();
