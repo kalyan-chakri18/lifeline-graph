@@ -29,6 +29,8 @@ from database import (
     utc_now,
     verify_password,
 )
+from enterprise import SCENARIO_TYPES, compute_dependency_intelligence, run_disruption_simulation
+from migrations import run_migrations
 from seed_expansion import seed_expansion
 from engine import (
     MATCH_WEIGHTS,
@@ -1596,6 +1598,541 @@ class LifelineHandler(BaseHTTPRequestHandler):
             self._send_json({"supplier": {"id": sup["id"], "name": sup["name"]}, "opportunities": opps})
             return
 
+        # ---------------- ENTERPRISE: DEPENDENCY INTELLIGENCE, SIMULATOR, RECOVERY PASSPORT, EVIDENCE, CAPACITY, COMMAND CENTER ----------------
+        if path == "/api/enterprise/summary" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
+            scoped_cid = user["entity_id"] if user["role"] == "company" else None
+            passports_q = "SELECT * FROM recovery_passports" + (" WHERE company_id = ?" if scoped_cid else "")
+            passports = [dict(r) for r in conn.execute(passports_q, (scoped_cid,) if scoped_cid else ()).fetchall()]
+            if user["role"] == "supplier":
+                passports = [p for p in passports if p["candidate_supplier_id"] == user["entity_id"]]
+            sims_q = "SELECT COUNT(*) FROM simulations" + (" WHERE company_id = ?" if scoped_cid else "")
+            sim_count = conn.execute(sims_q, (scoped_cid,) if scoped_cid else ()).fetchone()[0]
+            open_tasks = conn.execute(
+                "SELECT COUNT(*) FROM recovery_tasks WHERE status != 'done'" + (" AND company_id = ?" if scoped_cid else ""),
+                (scoped_cid,) if scoped_cid else (),
+            ).fetchone()[0]
+            cap_count = conn.execute("SELECT COUNT(*) FROM capacity_offers WHERE visibility = 'network'").fetchone()[0]
+            unver_ev = conn.execute("SELECT COUNT(*) FROM supplier_evidence WHERE verification_status = 'pending'").fetchone()[0]
+            self._send_json({
+                "recovery_passports_count": len(passports),
+                "approved_passports_count": sum(1 for p in passports if p["overall_status"] == "buyer_approved"),
+                "simulations_count": sim_count,
+                "open_tasks_count": open_tasks,
+                "capacity_offers_count": cap_count,
+                "pending_evidence_count": unver_ev,
+                "scenario_types": SCENARIO_TYPES,
+            })
+            return
+
+        # Dependency Intelligence (separated risk dimensions)
+        m = re.match(r"^/api/dependencies/(supplier|company)/([^/]+)$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            etype, eid = m.group(1), m.group(2)
+            if etype == "company" and user["role"] == "company" and user["entity_id"] != eid:
+                self._send_json({"error": "Forbidden: cannot inspect another organization's private dependency tree."}, 403)
+                return
+            if etype == "company" and user["role"] == "supplier":
+                self._send_json({"error": "Forbidden: suppliers cannot access organization dependency trees."}, 403)
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            sub_tier = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            evs = [dict(r) for r in conn.execute("SELECT * FROM supplier_evidence").fetchall()]
+            res = compute_dependency_intelligence(etype, eid, companies, suppliers, relationships, sub_tier, evs)
+            if "error" in res:
+                self._send_json(res, 404)
+                return
+            self._send_json(res)
+            return
+
+        # Disruption Simulator
+        if path == "/api/simulations" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            if user["role"] == "company":
+                rows = conn.execute("SELECT * FROM simulations WHERE company_id = ? ORDER BY created_at DESC LIMIT 50", (user["entity_id"],)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM simulations ORDER BY created_at DESC LIMIT 50").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["parameters"] = json.loads(d.pop("parameters_json") or "{}")
+                d["impact"] = json.loads(d.pop("impact_json") or "{}")
+                d["assumptions"] = json.loads(d.pop("assumptions_json") or "[]")
+                d["is_synthetic"] = bool(d["is_synthetic"])
+                out.append(d)
+            self._send_json({"simulations": out, "scenario_types": SCENARIO_TYPES})
+            return
+
+        if path == "/api/simulations/run" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            cid = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or "COMP-001")
+            comp = comp_map.get(cid)
+            if not comp:
+                self._send_json({"error": "Company not found"}, 404)
+                return
+            target_sid = body.get("target_supplier_id")
+            if not target_sid:
+                self._send_json({"error": "target_supplier_id is required"}, 400)
+                return
+            sub_tier = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            impact = run_disruption_simulation(
+                company=comp,
+                scenario_type=body.get("scenario_type") or "supplier_unavailable",
+                target_supplier_id=target_sid,
+                severity_pct=float(body.get("severity_pct") if body.get("severity_pct") not in (None, "") else 100),
+                delay_days=int(body.get("delay_days") if body.get("delay_days") not in (None, "") else 0),
+                companies=companies,
+                suppliers=suppliers,
+                relationships=relationships,
+                sub_tier_links=sub_tier,
+            )
+            sim_id = gen_id("SIM")
+            now = utc_now()
+            title = (body.get("title") or f"{impact['scenario_label']} — {impact['target_supplier']['name']}").strip()
+            params = {
+                "scenario_type": impact["scenario_type"],
+                "target_supplier_id": target_sid,
+                "severity_pct": float(body.get("severity_pct") if body.get("severity_pct") not in (None, "") else 100),
+                "delay_days": int(body.get("delay_days") if body.get("delay_days") not in (None, "") else 0),
+            }
+            conn.execute(
+                """INSERT INTO simulations (id, company_id, title, scenario_type, target_entity_type, target_entity_id,
+                   affected_material, parameters_json, impact_json, assumptions_json, is_synthetic, created_by, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sim_id, cid, title, impact["scenario_type"], "supplier", target_sid,
+                    impact["affected_components"][0]["material_name"] if impact["affected_components"] else "",
+                    json.dumps(params), json.dumps(impact), json.dumps(impact["assumptions"]), 1, user["id"], now,
+                ),
+            )
+            log_audit(conn, user, "RUN_SIMULATION", "simulation", sim_id, f"Saved hypothetical simulation '{title}'.")
+            conn.commit()
+            self._send_json({"id": sim_id, "title": title, "impact": impact, "created_at": now}, 201)
+            return
+
+        # Promote simulation to active Disruption Case
+        m = re.match(r"^/api/simulations/([^/]+)/promote$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            sim_id = m.group(1)
+            row = conn.execute("SELECT * FROM simulations WHERE id = ?", (sim_id,)).fetchone()
+            if not row:
+                self._send_json({"error": "Simulation not found"}, 404)
+                return
+            if user["role"] == "company" and row["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            did = gen_id("DIS")
+            now = utc_now()
+            mats = [row["affected_material"]] if row["affected_material"] else ["Simulated Component"]
+            conn.execute(
+                """INSERT INTO disruptions (id, company_id, supplier_id, relationship_id, affected_materials, reason, severity, status, estimated_duration_days, selected_alternative_id, reported_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (did, row["company_id"], row["target_entity_id"], None, json.dumps(mats), f"[Promoted from {sim_id}] {row['title']}", "high", "open", 21, None, user["id"], now, now),
+            )
+            conn.execute("UPDATE simulations SET saved_as_disruption_id = ? WHERE id = ?", (did, sim_id))
+            # Auto-create initial Recovery Command Center checklist tasks
+            for idx, (ttitle, prio) in enumerate([
+                ("Confirm affected inventory buffer & production runway", "critical"),
+                ("Open Lifeline Recovery Passport for top backup candidate(s)", "high"),
+                ("Verify technical specification & certification evidence", "high"),
+                ("Obtain written available capacity confirmation from backup supplier", "high"),
+                ("Review commercial terms & approve replacement allocation", "medium"),
+            ], 1):
+                conn.execute(
+                    """INSERT INTO recovery_tasks (id, disruption_id, company_id, title, owner_name, owner_role, priority, status, notes, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (gen_id("TSK"), did, row["company_id"], ttitle, user["full_name"], user["role"], prio, "todo", "", now, now),
+                )
+            log_audit(conn, user, "PROMOTE_SIMULATION", "disruption", did, f"Promoted simulation {sim_id} to active disruption case.")
+            conn.commit()
+            self._send_json({"ok": True, "disruption_id": did}, 201)
+            return
+
+        # Supplier Evidence Management
+        m = re.match(r"^/api/suppliers/([^/]+)/evidence$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            sid = m.group(1)
+            rows = [dict(r) for r in conn.execute("SELECT * FROM supplier_evidence WHERE supplier_id = ? ORDER BY created_at DESC", (sid,)).fetchall()]
+            self._send_json({"evidence": rows})
+            return
+
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            sid = m.group(1)
+            if user["role"] == "supplier" and user["entity_id"] != sid:
+                self._send_json({"error": "Forbidden: cannot add evidence to another supplier."}, 403)
+                return
+            body = self._read_json()
+            claim_text = (body.get("claim_text") or "").strip()
+            if not claim_text:
+                self._send_json({"error": "claim_text is required"}, 400)
+                return
+            ev_id = gen_id("EVD")
+            now = utc_now()
+            vstat = "pending"  # Never auto-verify claims on submission!
+            conn.execute(
+                """INSERT INTO supplier_evidence (id, supplier_id, claim_type, claim_text, source, verification_status, verified_by, verified_at, expiry_date, notes, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    ev_id, sid, body.get("claim_type") or "technical_spec", claim_text,
+                    body.get("source") or "Direct Submission", vstat, None, None,
+                    body.get("expiry_date") or None, body.get("notes") or "", now,
+                ),
+            )
+            log_audit(conn, user, "ADD_EVIDENCE", "supplier", sid, f"Added pending evidence claim ({ev_id}).")
+            conn.commit()
+            self._send_json({"ok": True, "id": ev_id, "verification_status": vstat}, 201)
+            return
+
+        m = re.match(r"^/api/evidence/([^/]+)$", path)
+        if m and method in ("PUT", "PATCH"):
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            ev_id = m.group(1)
+            body = self._read_json()
+            status = body.get("verification_status", "verified")
+            if status not in ("verified", "pending", "expired", "rejected"):
+                self._send_json({"error": "Invalid verification_status"}, 400)
+                return
+            now = utc_now()
+            cur = conn.execute(
+                "UPDATE supplier_evidence SET verification_status=?, verified_by=?, verified_at=?, notes=COALESCE(?, notes) WHERE id=?",
+                (status, user["full_name"] if status == "verified" else None, now if status == "verified" else None, body.get("notes"), ev_id),
+            )
+            if cur.rowcount == 0:
+                self._send_json({"error": "Evidence record not found"}, 404)
+                return
+            log_audit(conn, user, "VERIFY_EVIDENCE", "evidence", ev_id, f"Set evidence verification status to {status.upper()}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": ev_id, "verification_status": status})
+            return
+
+        # Lifeline Recovery Passport (Signature Feature!)
+        if path == "/api/recovery-passports" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, _, _, _ = self._load_all(conn)
+            comp_map = {c["id"]: c for c in companies}
+            sup_map = {s["id"]: s for s in suppliers}
+            if user["role"] == "company":
+                rows = conn.execute("SELECT * FROM recovery_passports WHERE company_id = ? ORDER BY updated_at DESC", (user["entity_id"],)).fetchall()
+            elif user["role"] == "supplier":
+                rows = conn.execute("SELECT * FROM recovery_passports WHERE candidate_supplier_id = ? ORDER BY updated_at DESC", (user["entity_id"],)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM recovery_passports ORDER BY updated_at DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["approval_history"] = json.loads(d.get("approval_history") or "[]")
+                d["company_name"] = comp_map.get(d["company_id"], {}).get("name", d["company_id"])
+                d["candidate_supplier_name"] = sup_map.get(d["candidate_supplier_id"], {}).get("name", d["candidate_supplier_id"])
+                d["failed_supplier_name"] = sup_map.get(d["failed_supplier_id"], {}).get("name", d["failed_supplier_id"]) if d.get("failed_supplier_id") else None
+                out.append(d)
+            self._send_json({"passports": out})
+            return
+
+        if path == "/api/recovery-passports" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            cid = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or "COMP-001")
+            cand_sid = body.get("candidate_supplier_id")
+            mat = (body.get("material_name") or "").strip()
+            if not cand_sid or not mat:
+                self._send_json({"error": "candidate_supplier_id and material_name are required"}, 400)
+                return
+            pid = gen_id("LRP")
+            now = utc_now()
+            hist = [{"ts": now, "actor": user["full_name"], "action": "Created Lifeline Recovery Passport (status: candidate_found)"}]
+            conn.execute(
+                """INSERT INTO recovery_passports (
+                    id, company_id, disruption_id, failed_supplier_id, candidate_supplier_id, material_name,
+                    overall_status, rationale, unit, approval_history, reviewed_by, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    pid, cid, body.get("disruption_id") or None, body.get("failed_supplier_id") or None,
+                    cand_sid, mat, "candidate_found", body.get("rationale") or "",
+                    body.get("unit") or "units/mo", json.dumps(hist), user["full_name"], now, now,
+                ),
+            )
+            log_audit(conn, user, "CREATE_PASSPORT", "recovery_passport", pid, f"Opened Lifeline Recovery Passport for {cand_sid} ({mat}).")
+            conn.commit()
+            self._send_json({"ok": True, "id": pid, "overall_status": "candidate_found"}, 201)
+            return
+
+        m = re.match(r"^/api/recovery-passports/([^/]+)$", path)
+        if m and method in ("PUT", "PATCH"):
+            user = self._require_auth(conn, ["admin", "company", "supplier"])
+            if not user:
+                return
+            pid = m.group(1)
+            row = conn.execute("SELECT * FROM recovery_passports WHERE id = ?", (pid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Recovery Passport not found"}, 404)
+                return
+            if user["role"] == "company" and row["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            if user["role"] == "supplier" and row["candidate_supplier_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            body = self._read_json()
+            existing = dict(row)
+            hist = json.loads(existing.get("approval_history") or "[]")
+            now = utc_now()
+            allowed_fields = [
+                "overall_status", "tech_spec_status", "quality_status", "certification_status",
+                "production_capacity_status", "available_capacity_status", "lead_time_status",
+                "moq_status", "commercial_status", "logistics_status", "buyer_approval_status",
+                "commercial_terms", "rationale",
+            ]
+            # Suppliers can only update capacity/MOQ/lead-time self-declarations — never buyer_approval!
+            if user["role"] == "supplier":
+                allowed_fields = ["production_capacity_status", "available_capacity_status", "lead_time_status", "moq_status", "commercial_terms"]
+            updates = {}
+            for k in allowed_fields:
+                if k in body and body[k] is not None:
+                    updates[k] = body[k]
+            if body.get("moq_value") not in (None, ""):
+                updates["moq_value"] = float(body["moq_value"])
+            if body.get("quoted_lead_time_days") not in (None, ""):
+                updates["quoted_lead_time_days"] = int(body["quoted_lead_time_days"])
+            if body.get("confirmed_capacity") not in (None, ""):
+                updates["confirmed_capacity"] = float(body["confirmed_capacity"])
+            updates["updated_at"] = now
+            if user["role"] in ("admin", "company"):
+                updates["reviewed_by"] = user["full_name"]
+            if updates.get("overall_status") and updates["overall_status"] != existing["overall_status"]:
+                hist.append({"ts": now, "actor": user["full_name"], "action": f"Status changed: {existing['overall_status']} -> {updates['overall_status']}"})
+            else:
+                hist.append({"ts": now, "actor": user["full_name"], "action": f"Updated fields: {', '.join(k for k in updates if k not in ('updated_at','reviewed_by'))}"})
+            updates["approval_history"] = json.dumps(hist)
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE recovery_passports SET {sets} WHERE id = ?", list(updates.values()) + [pid])
+            log_audit(conn, user, "UPDATE_PASSPORT", "recovery_passport", pid, f"Updated Recovery Passport ({updates.get('overall_status', existing['overall_status'])}).")
+            conn.commit()
+            self._send_json({"ok": True, "id": pid, "overall_status": updates.get("overall_status", existing["overall_status"])})
+            return
+
+        # Capacity Exchange (controlled B2B published capacity)
+        if path == "/api/capacity-exchange" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            _, suppliers, _, _, _ = self._load_all(conn)
+            sup_map = {s["id"]: s for s in suppliers}
+            if user["role"] == "supplier":
+                rows = conn.execute("SELECT * FROM capacity_offers WHERE supplier_id = ? OR visibility = 'network' ORDER BY updated_at DESC", (user["entity_id"],)).fetchall()
+            elif user["role"] == "company":
+                rows = conn.execute("SELECT * FROM capacity_offers WHERE visibility = 'network' ORDER BY updated_at DESC").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM capacity_offers ORDER BY updated_at DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                s = sup_map.get(d["supplier_id"], {})
+                d["supplier_name"] = s.get("name", d["supplier_id"])
+                d["location"] = s.get("location", "")
+                d["supplier_verification"] = s.get("verification_status", "pending")
+                d["is_demo"] = bool(d["is_demo"])
+                out.append(d)
+            self._send_json({"offers": out})
+            return
+
+        if path == "/api/capacity-exchange" and method == "POST":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            body = self._read_json()
+            sid = user["entity_id"] if user["role"] == "supplier" else body.get("supplier_id")
+            comp_name = (body.get("component_name") or "").strip()
+            if not sid or not comp_name:
+                self._send_json({"error": "supplier_id and component_name are required"}, 400)
+                return
+            oid = gen_id("CAP")
+            now = utc_now()
+            # Unconfirmed self-published capacity is NEVER marked verified automatically
+            vstat = "unverified"
+            conn.execute(
+                """INSERT INTO capacity_offers (id, supplier_id, component_name, stated_capacity, confirmed_available_capacity,
+                   unit, moq, lead_time_days, verification_status, visibility, valid_until, notes, is_demo, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    oid, sid, comp_name,
+                    float(body["stated_capacity"]) if body.get("stated_capacity") not in (None, "") else None,
+                    None,
+                    body.get("unit") or "units/mo",
+                    float(body["moq"]) if body.get("moq") not in (None, "") else None,
+                    int(body["lead_time_days"]) if body.get("lead_time_days") not in (None, "") else None,
+                    vstat,
+                    body.get("visibility") if body.get("visibility") in ("network", "private") else "network",
+                    body.get("valid_until") or None,
+                    body.get("notes") or "", 0, now, now,
+                ),
+            )
+            log_audit(conn, user, "PUBLISH_CAPACITY", "capacity_offer", oid, f"Published unverified capacity offer for {comp_name}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": oid, "verification_status": vstat}, 201)
+            return
+
+        m = re.match(r"^/api/capacity-exchange/([^/]+)$", path)
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["admin", "supplier"])
+            if not user:
+                return
+            oid = m.group(1)
+            row = conn.execute("SELECT supplier_id FROM capacity_offers WHERE id = ?", (oid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Offer not found"}, 404)
+                return
+            if user["role"] == "supplier" and row["supplier_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            conn.execute("DELETE FROM capacity_offers WHERE id = ?", (oid,))
+            log_audit(conn, user, "DELETE_CAPACITY", "capacity_offer", oid, "Removed capacity offer.")
+            conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        # Recovery Command Center (Tasks & Strategies per disruption)
+        m = re.match(r"^/api/disruptions/([^/]+)/command-center$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            did = m.group(1)
+            dis = conn.execute("SELECT * FROM disruptions WHERE id = ?", (did,)).fetchone()
+            if not dis:
+                self._send_json({"error": "Disruption not found"}, 404)
+                return
+            if user["role"] == "company" and dis["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            tasks = [dict(r) for r in conn.execute("SELECT * FROM recovery_tasks WHERE disruption_id = ? ORDER BY created_at ASC", (did,)).fetchall()]
+            strategies = [dict(r) for r in conn.execute("SELECT * FROM recovery_strategies WHERE disruption_id = ? ORDER BY created_at ASC", (did,)).fetchall()]
+            if not strategies:
+                # Seed default comparable strategies transparently (no fabricated costs!)
+                now = utc_now()
+                defaults = [
+                    ("alternative_supplier", "Qualified Alternative Supplier", "Shift full affected demand to a verified backup supplier after Recovery Passport approval.", "Requires confirmed available capacity and technical fit.", "Lead time & MOQ qualification required.", None, "Requires supplier quote"),
+                    ("split_sourcing", "Dual / Split Sourcing (60/40)", "Distribute volume across two compatible suppliers to eliminate single-source exposure.", "Both suppliers hold compatible specs and certifications.", "Higher coordination overhead & dual logistics.", None, "Requires dual quotes"),
+                    ("inventory_allocation", "Buffer Inventory Reallocation", "Draw down existing safety stock while replacement orders are expedited.", "Actual on-hand buffer matches registry stock.", "Temporary bridge only; depletes safety stock.", 7, "Internal holding cost"),
+                    ("production_reallocation", "Production Schedule Reallocation", "Resequence production lines toward unaffected SKUs during outage window.", "Customer order flexibility exists.", "May delay impacted customer deliveries.", 14, "Schedule variance"),
+                    ("temporary_substitution", "Temporary Material Substitution", "Qualify an engineering-approved substitute grade while primary recovers.", "Engineering sign-off required before deployment.", "Strict quality & compliance gate.", 21, "Qualification & testing cost"),
+                ]
+                for stype, stitle, sdesc, sass, scons, sdays, scost in defaults:
+                    sid_st = gen_id("STR")
+                    conn.execute(
+                        """INSERT INTO recovery_strategies (id, disruption_id, company_id, strategy_type, title, description, assumptions, constraints, estimated_time_days, estimated_cost_note, status, selected, created_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (sid_st, did, dis["company_id"], stype, stitle, sdesc, sass, scons, sdays, scost, "proposed", 0, now),
+                    )
+                conn.commit()
+                strategies = [dict(r) for r in conn.execute("SELECT * FROM recovery_strategies WHERE disruption_id = ? ORDER BY created_at ASC", (did,)).fetchall()]
+            passports = [dict(r) for r in conn.execute("SELECT * FROM recovery_passports WHERE disruption_id = ? OR (company_id = ? AND failed_supplier_id = ?)", (did, dis["company_id"], dis["supplier_id"])).fetchall()]
+            self._send_json({"disruption_id": did, "tasks": tasks, "strategies": strategies, "passports": passports})
+            return
+
+        m = re.match(r"^/api/disruptions/([^/]+)/tasks$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            did = m.group(1)
+            dis = conn.execute("SELECT company_id FROM disruptions WHERE id = ?", (did,)).fetchone()
+            if not dis:
+                self._send_json({"error": "Disruption not found"}, 404)
+                return
+            if user["role"] == "company" and dis["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            body = self._read_json()
+            title = (body.get("title") or "").strip()
+            if not title:
+                self._send_json({"error": "Task title is required"}, 400)
+                return
+            tid = gen_id("TSK")
+            now = utc_now()
+            conn.execute(
+                """INSERT INTO recovery_tasks (id, disruption_id, company_id, title, owner_name, owner_role, priority, status, due_date, notes, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    tid, did, dis["company_id"], title,
+                    body.get("owner_name") or user["full_name"], body.get("owner_role") or user["role"],
+                    body.get("priority") or "medium", "todo", body.get("due_date") or None,
+                    body.get("notes") or "", now, now,
+                ),
+            )
+            log_audit(conn, user, "CREATE_TASK", "recovery_task", tid, f"Added recovery task '{title}' to {did}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": tid}, 201)
+            return
+
+        m = re.match(r"^/api/tasks/([^/]+)$", path)
+        if m and method in ("PUT", "PATCH"):
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            tid = m.group(1)
+            row = conn.execute("SELECT * FROM recovery_tasks WHERE id = ?", (tid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Task not found"}, 404)
+                return
+            if user["role"] == "company" and row["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            body = self._read_json()
+            new_stat = body.get("status", row["status"])
+            if new_stat not in ("todo", "in_progress", "blocked", "done"):
+                self._send_json({"error": "Invalid task status"}, 400)
+                return
+            conn.execute("UPDATE recovery_tasks SET status=?, updated_at=? WHERE id=?", (new_stat, utc_now(), tid))
+            log_audit(conn, user, "UPDATE_TASK", "recovery_task", tid, f"Task status -> {new_stat.upper()}.")
+            conn.commit()
+            self._send_json({"ok": True, "id": tid, "status": new_stat})
+            return
+
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            tid = m.group(1)
+            row = conn.execute("SELECT company_id FROM recovery_tasks WHERE id = ?", (tid,)).fetchone()
+            if not row:
+                self._send_json({"error": "Task not found"}, 404)
+                return
+            if user["role"] == "company" and row["company_id"] != user["entity_id"]:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            conn.execute("DELETE FROM recovery_tasks WHERE id = ?", (tid,))
+            conn.commit()
+            self._send_json({"ok": True})
+            return
+
         # ---------------- AI ANALYST & CHATBOT ASSISTANT ----------------
         if path == "/api/ai/analyst" and method == "GET":
             user = self._require_auth(conn, ["admin", "company"])
@@ -1658,7 +2195,7 @@ class LifelineHandler(BaseHTTPRequestHandler):
             companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
             comp_map = {c["id"]: c for c in companies}
             sup_map = {s["id"]: s for s in suppliers}
-            cid = self._q(qs, "company_id")
+            cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
             show_alts = parse_bool(self._q(qs, "show_alternatives", "true"))
 
             nodes = []
@@ -1695,7 +2232,27 @@ class LifelineHandler(BaseHTTPRequestHandler):
                     "dependency_pct": r["dependency_pct"], "essentiality": r["essentiality"],
                     "status": "disrupted" if s["operational_status"] == "disrupted" else r["status"],
                     "kind": "primary" if r["dependency_pct"] >= 50 else "backup",
+                    "provenance": "confirmed",
+                    "relationship_kind": "supplies",
                 })
+
+            # Include confirmed & inferred sub-tier, route, and facility links for visible nodes
+            for tl in conn.execute("SELECT * FROM sub_tier_links").fetchall():
+                tld = dict(tl)
+                if tld["target_id"] in seen_nodes:
+                    if tld["source_id"] not in seen_nodes:
+                        nodes.append({
+                            "id": tld["source_id"], "label": tld["source_label"], "short": tld["source_type"].upper(),
+                            "type": tld["source_type"], "location": "", "status": tld["provenance"],
+                            "provenance": tld["provenance"], "confidence": tld["confidence"],
+                        })
+                        seen_nodes.add(tld["source_id"])
+                    edges.append({
+                        "id": tld["id"], "source": tld["source_id"], "target": tld["target_id"],
+                        "label": f"{tld['relationship_kind']} ({tld['provenance']})",
+                        "status": tld["provenance"], "kind": tld["provenance"],
+                        "provenance": tld["provenance"], "relationship_kind": tld["relationship_kind"],
+                    })
 
             # Recovery / Alternative edges for active disruptions or requested company
             active_dis = [d for d in disruptions if d["status"] != "resolved" and (not cid or d["company_id"] == cid)]
@@ -1879,6 +2436,7 @@ def run_server():
     conn = get_conn()
     try:
         seed_expansion(conn)
+        run_migrations(conn)
     finally:
         conn.close()
     server = ThreadingHTTPServer((HOST, PORT), LifelineHandler)

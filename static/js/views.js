@@ -55,10 +55,10 @@ window.LG_VIEWS = (function () {
 
         <section class="landing-hero">
           <div>
-            <div class="hero-eyebrow"><span class="pulse-dot"></span> AI-Powered Business Continuity Network · Secure Role-Based Access</div>
-            <h1>WHEN SUPPLY CHAINS BREAK, <span class="accent">BUSINESS SHOULDN'T.</span></h1>
+            <div class="hero-eyebrow"><span class="pulse-dot"></span> THE INDUSTRIAL RESILIENCE NETWORK · Enterprise Edition</div>
+            <h1>Know every dependency. <span class="accent">Verify every alternative.</span> Coordinate every recovery.</h1>
             <p class="lead">
-              An intelligent supply-chain resilience network connecting companies with alternative suppliers, identifying vulnerabilities, and enabling faster recovery from disruptions.
+              Enterprise supply-chain intelligence platform helping manufacturers trace sub-tier exposure, simulate disruptions under explicit assumptions, qualify replacements through the Lifeline Recovery Passport, and coordinate recovery.
             </p>
             <div class="hero-ctas">
               <button class="btn btn-primary btn-lg" onclick="window.LG_APP.openAuthModal('login')">${LG_ICONS('network', 18)} Sign In to Network</button>
@@ -754,6 +754,7 @@ window.LG_VIEWS = (function () {
                 </div>
                 ${LG_MATCHING.renderCards(rep.alternatives, { compareIds: state.compareIds, materialName: rep.affected_material, disruptionId: rep.disruption.id, requiredQty: rep.required_qty })}
               </div>
+              ${window.LG_ENTERPRISE && state.cache.commandCenter ? LG_ENTERPRISE.commandCenterPanel(state.cache.commandCenter, rep.disruption.id) : ''}
             </div>
           </div>
         ` : ''}

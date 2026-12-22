@@ -1,17 +1,21 @@
 /* Main Application Controller, Router, Modals & RBAC for LIFELINE GRAPH */
 window.LG_APP = (function () {
   const NAV_ITEMS = [
-    { id: 'overview', label: 'Overview', icon: 'layout', roles: ['admin', 'company', 'supplier'], section: 'Workspace' },
-    { id: 'companies', label: 'Companies', icon: 'building', roles: ['admin', 'company', 'supplier'], section: 'Network' },
-    { id: 'suppliers', label: 'Suppliers', icon: 'factory', roles: ['admin', 'company', 'supplier'], section: 'Network' },
-    { id: 'alternatives', label: 'Find Alternative Suppliers', icon: 'sparkles', roles: ['admin', 'company'], section: 'Intelligence' },
-    { id: 'ai_analyst', label: 'AI Analyst', icon: 'shield-check', roles: ['admin', 'company'], section: 'Intelligence' },
-    { id: 'disruptions', label: 'Disruptions', icon: 'alert-triangle', roles: ['admin', 'company', 'supplier'], section: 'Intelligence', badgeKey: 'disruptions' },
-    { id: 'criticality', label: 'Criticality Analysis', icon: 'shield-alert', roles: ['admin', 'company'], section: 'Analytics' },
+    { id: 'overview', label: 'Executive Overview', icon: 'layout', roles: ['admin', 'company', 'supplier'], section: 'Command' },
+    { id: 'graph', label: 'Network Intelligence', icon: 'network', roles: ['admin', 'company', 'supplier'], section: 'Intelligence' },
+    { id: 'dependency_explorer', label: 'Dependency Explorer', icon: 'layers', roles: ['admin', 'company', 'supplier'], section: 'Intelligence' },
+    { id: 'simulator', label: 'Disruption Simulator', icon: 'zap', roles: ['admin', 'company'], section: 'Intelligence' },
+    { id: 'suppliers', label: 'Supplier Intelligence', icon: 'factory', roles: ['admin', 'company', 'supplier'], section: 'Sourcing' },
+    { id: 'companies', label: 'Organizations', icon: 'building', roles: ['admin', 'company', 'supplier'], section: 'Sourcing' },
+    { id: 'alternatives', label: 'Find Alternative Suppliers', icon: 'sparkles', roles: ['admin', 'company'], section: 'Sourcing' },
+    { id: 'recovery_passports', label: 'Recovery Passports', icon: 'shield-check', roles: ['admin', 'company', 'supplier'], section: 'Recovery' },
+    { id: 'disruptions', label: 'Recovery Command Center', icon: 'alert-triangle', roles: ['admin', 'company', 'supplier'], section: 'Recovery', badgeKey: 'disruptions' },
+    { id: 'capacity_exchange', label: 'Capacity Exchange', icon: 'inbox', roles: ['admin', 'company', 'supplier'], section: 'Recovery' },
+    { id: 'ai_analyst', label: 'AI Analyst', icon: 'shield-alert', roles: ['admin', 'company'], section: 'Analytics' },
+    { id: 'criticality', label: 'Criticality Analysis', icon: 'bar-chart', roles: ['admin', 'company'], section: 'Analytics' },
     { id: 'vulnerability', label: 'Vulnerability Analysis', icon: 'activity', roles: ['admin', 'company'], section: 'Analytics' },
-    { id: 'graph', label: 'Network Graph', icon: 'network', roles: ['admin', 'company', 'supplier'], section: 'Visualization' },
-    { id: 'map', label: 'Geographical Map', icon: 'map', roles: ['admin', 'company', 'supplier'], section: 'Visualization' },
-    { id: 'reports', label: 'Reports', icon: 'file-text', roles: ['admin', 'company'], section: 'Governance' },
+    { id: 'map', label: 'Geographical Map', icon: 'map', roles: ['admin', 'company', 'supplier'], section: 'Analytics' },
+    { id: 'reports', label: 'Reports & Audit', icon: 'file-text', roles: ['admin', 'company'], section: 'Governance' },
     { id: 'settings', label: 'Settings', icon: 'settings', roles: ['admin', 'company', 'supplier'], section: 'Governance' },
   ];
 
@@ -38,7 +42,16 @@ window.LG_APP = (function () {
       duplicates: [],
       relationships: [],
       aiAnalyst: null,
+      dependencyIntel: null,
+      simulations: [],
+      scenarioTypes: null,
+      latestSimulation: null,
+      passports: [],
+      capacityOffers: [],
+      commandCenter: null,
     },
+    depType: 'supplier',
+    depId: '',
     aiAnalystCompanyId: '',
     companyFilters: { q: '', industry: '', verification_status: '', max_distance_km: '' },
     supplierFilters: { q: '', category: '', operational_status: '', certification: '', max_lead_time: '', max_distance_km: '' },
@@ -176,12 +189,38 @@ window.LG_APP = (function () {
       if (!state.cache.matchResult) {
         state.cache.matchResult = await LG_API.post('/api/match', state.matchForm);
       }
+    } else if (viewId === 'dependency_explorer') {
+      state.cache.suppliers = (await LG_API.get('/api/suppliers')).suppliers;
+      state.cache.companies = (await LG_API.get('/api/companies')).companies;
+      if (!state.depId) state.depId = state.cache.suppliers[0]?.id || 'SUP-001';
+      if (state.user.role === 'supplier') state.depType = 'supplier';
+      state.cache.dependencyIntel = await LG_API.get(`/api/dependencies/${state.depType}/${state.depId}`);
+    } else if (viewId === 'simulator') {
+      state.cache.suppliers = (await LG_API.get('/api/suppliers')).suppliers;
+      state.cache.companies = (await LG_API.get('/api/companies')).companies;
+      const sr = await LG_API.get('/api/simulations');
+      state.cache.simulations = sr.simulations || [];
+      state.cache.scenarioTypes = sr.scenario_types || null;
+    } else if (viewId === 'recovery_passports') {
+      state.cache.suppliers = (await LG_API.get('/api/suppliers')).suppliers;
+      state.cache.passports = (await LG_API.get('/api/recovery-passports')).passports || [];
+    } else if (viewId === 'capacity_exchange') {
+      state.cache.suppliers = (await LG_API.get('/api/suppliers')).suppliers;
+      state.cache.capacityOffers = (await LG_API.get('/api/capacity-exchange')).offers || [];
     } else if (viewId === 'disruptions') {
       state.cache.disruptions = (await LG_API.get('/api/disruptions')).disruptions;
       if (!state.cache.disruptions.length) {
         state.cache.disruptionReport = null;
-      } else if (!state.cache.disruptionReport || !state.cache.disruptions.some((d) => d.id === state.cache.disruptionReport.disruption.id)) {
-        state.cache.disruptionReport = await LG_API.get(`/api/disruptions/${state.cache.disruptions[0].id}/report`);
+        state.cache.commandCenter = null;
+      } else {
+        if (!state.cache.disruptionReport || !state.cache.disruptions.some((d) => d.id === state.cache.disruptionReport.disruption.id)) {
+          state.cache.disruptionReport = await LG_API.get(`/api/disruptions/${state.cache.disruptions[0].id}/report`);
+        }
+        if (state.user.role !== 'supplier' && state.cache.disruptionReport?.disruption?.id) {
+          state.cache.commandCenter = await LG_API.get(`/api/disruptions/${state.cache.disruptionReport.disruption.id}/command-center`);
+        } else {
+          state.cache.commandCenter = null;
+        }
       }
     } else if (viewId === 'criticality') {
       state.cache.criticality = await LG_API.get('/api/analytics/criticality');
@@ -326,6 +365,10 @@ window.LG_APP = (function () {
       else if (state.view === 'map') viewHtml = LG_VIEWS.map(state.cache, state);
       else if (state.view === 'reports') viewHtml = LG_VIEWS.reports(state.cache, state.user);
       else if (state.view === 'ai_analyst') viewHtml = LG_VIEWS.aiAnalyst(state.cache, state.user);
+      else if (state.view === 'dependency_explorer') viewHtml = LG_ENTERPRISE.dependencyExplorer(state.cache, state.user, state);
+      else if (state.view === 'simulator') viewHtml = LG_ENTERPRISE.simulator(state.cache, state.user);
+      else if (state.view === 'recovery_passports') viewHtml = LG_ENTERPRISE.recoveryPassports(state.cache, state.user);
+      else if (state.view === 'capacity_exchange') viewHtml = LG_ENTERPRISE.capacityExchange(state.cache, state.user);
       else if (state.view === 'settings') viewHtml = LG_VIEWS.settings(state.cache, state.user);
     } catch (e) {
       viewHtml = `<div class="alert alert-red">Render error: ${esc(e.message)}</div>`;
@@ -441,6 +484,9 @@ window.LG_APP = (function () {
   async function loadDisruptionReport(did) {
     try {
       state.cache.disruptionReport = await LG_API.get(`/api/disruptions/${did}/report`);
+      if (state.user.role !== 'supplier') {
+        state.cache.commandCenter = await LG_API.get(`/api/disruptions/${did}/command-center`);
+      }
       render();
       afterRender('disruptions');
     } catch (e) { toast(e.message, 'error'); }
@@ -534,8 +580,27 @@ window.LG_APP = (function () {
   async function openSupplierDetail(sid) {
     try {
       const d = await LG_API.get(`/api/suppliers/${sid}`);
+      let evList = [];
+      try { evList = (await LG_API.get(`/api/suppliers/${sid}/evidence`)).evidence || []; } catch {}
       const s = d.supplier;
       const c = d.criticality;
+      const evHtml = `
+        <div style="margin-top:8px;">
+          <h4 style="font-size:13px;margin-bottom:6px;">Evidence & Verification Provenance (${evList.length})</h4>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Claim</th><th>Source</th><th>Status</th><th>Reviewer / Expiry</th>${state.user?.role === 'admin' ? '<th>Action</th>' : ''}</tr></thead>
+            <tbody>
+              ${evList.length ? evList.map((ev) => `<tr>
+                <td class="text-xs"><strong>${esc(ev.claim_type.replace(/_/g, ' '))}:</strong> ${esc(ev.claim_text)}</td>
+                <td class="text-xs text-muted">${esc(ev.source)}</td>
+                <td>${window.LG_ENTERPRISE ? LG_ENTERPRISE.passportStatusBadge(ev.verification_status) : LG_VIEWS.statusBadge(ev.verification_status)}</td>
+                <td class="text-xs text-muted">${esc(ev.verified_by || 'Unverified')}${ev.expiry_date ? `<br/>Exp: ${esc(ev.expiry_date)}` : ''}</td>
+                ${state.user?.role === 'admin' ? `<td><button class="btn btn-success btn-sm" onclick="window.LG_APP.verifyEvidence('${esc(ev.id)}','verified','${esc(sid)}')">Verify</button> <button class="btn btn-danger btn-sm" onclick="window.LG_APP.verifyEvidence('${esc(ev.id)}','rejected','${esc(sid)}')">Reject</button></td>` : ''}
+              </tr>`).join('') : `<tr><td colspan="${state.user?.role === 'admin' ? 5 : 4}" class="text-xs text-muted" style="padding:10px;">No evidence records attached yet.</td></tr>`}
+            </tbody>
+          </table></div>
+        </div>
+      `;
       const body = `
         <div class="stack" style="gap:14px;">
           <div class="row-between">
@@ -558,10 +623,12 @@ window.LG_APP = (function () {
           <div><strong>Technical Specifications:</strong> ${Object.entries(s.specifications || {}).map(([k, v]) => `<span class="badge badge-slate" style="margin:2px;">${esc(k)}: ${esc(v)}</span>`).join(' ') || '<em class="text-muted">Unavailable</em>'}</div>
           <div><strong>Dependent Companies (${d.relationships.length}):</strong> ${d.relationships.map((r) => `<span class="badge badge-navy" style="margin:2px;">${esc(r.company_name)} · ${r.dependency_pct}%</span>`).join(' ') || '<span class="text-muted text-sm">None linked yet</span>'}</div>
           <div class="text-xs text-muted">Contact: ${esc(s.contact_name)} · ${esc(s.contact_email)} · ${esc(s.contact_phone)}</div>
+          ${evHtml}
         </div>
       `;
       openModal('Supplier Intelligence Profile', body, `
         <button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Close</button>
+        ${state.user?.role !== 'supplier' ? `<button class="btn btn-primary" onclick="window.LG_APP.closeModal(); window.LG_APP.createPassport('${s.id}', '${esc(s.products[0] || '')}', '', '')">Open Recovery Passport</button>` : ''}
         <button class="btn btn-success" onclick="window.LG_APP.openEnquiryModal('${s.id}', '${esc(s.products[0] || '')}', '', 0, 100)">${LG_ICONS('send', 14)} Send Supply Enquiry</button>
       `, true);
     } catch (e) { toast(e.message, 'error'); }
@@ -1036,6 +1103,183 @@ window.LG_APP = (function () {
     } catch (e) { toast(e.message, 'error'); }
   }
 
+  /* ---------------- ENTERPRISE ACTIONS: DEPENDENCY, SIMULATOR, PASSPORT, EVIDENCE, CAPACITY, COMMAND CENTER ---------------- */
+  async function changeDepTarget() {
+    const tEl = document.getElementById('dep-type');
+    const iEl = document.getElementById('dep-id');
+    const nextType = tEl ? tEl.value : 'supplier';
+    if (nextType !== state.depType) {
+      state.depType = nextType;
+      state.depId = nextType === 'company' ? (state.user.role === 'company' ? state.user.entity_id : (state.cache.companies[0]?.id || 'COMP-001')) : (state.cache.suppliers[0]?.id || 'SUP-001');
+    } else if (iEl) {
+      state.depId = iEl.value;
+    }
+    try {
+      state.cache.dependencyIntel = await LG_API.get(`/api/dependencies/${state.depType}/${state.depId}`);
+      render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function submitSimulation(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      const res = await LG_API.post('/api/simulations/run', Object.fromEntries(fd.entries()));
+      state.cache.latestSimulation = res;
+      state.cache.simulations = (await LG_API.get('/api/simulations')).simulations || [];
+      render();
+      toast('Hypothetical disruption simulation completed and saved.', 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function promoteSimulation(simId) {
+    try {
+      const res = await LG_API.post(`/api/simulations/${simId}/promote`, {});
+      toast(`Promoted to active Disruption Case ${res.disruption_id} with Recovery Checklist.`, 'success');
+      await navigate('disruptions');
+      await loadDisruptionReport(res.disruption_id);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function createPassport(candSid, materialName, failedSid, disId) {
+    try {
+      await LG_API.post('/api/recovery-passports', {
+        candidate_supplier_id: candSid,
+        material_name: materialName,
+        failed_supplier_id: failedSid || null,
+        disruption_id: disId || null,
+      });
+      toast('Lifeline Recovery Passport created (status: candidate found).', 'success');
+      await navigate('recovery_passports');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function openCreatePassportModal() {
+    const sups = state.cache.suppliers || [];
+    const body = `
+      <form id="lrp-create-form" class="stack" style="gap:12px;" onsubmit="window.LG_APP.submitCreatePassport(event)">
+        <div class="field"><label>Candidate Alternative Supplier *</label><select class="select" name="candidate_supplier_id">${sups.map((s) => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.material_category)})</option>`).join('')}</select></div>
+        <div class="field"><label>Material / Component *</label><input class="input" name="material_name" placeholder="e.g. EV-Grade Silicon Electrical Steel" required /></div>
+        <div class="field"><label>Replacing Failed Supplier (optional)</label><select class="select" name="failed_supplier_id"><option value="">None / Dual-source qualification</option>${sups.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Qualification Rationale</label><textarea class="textarea" name="rationale" placeholder="Why this candidate is being evaluated..."></textarea></div>
+      </form>
+    `;
+    openModal('New Lifeline Recovery Passport', body, `<button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Cancel</button><button class="btn btn-primary" type="submit" form="lrp-create-form">Open Passport</button>`);
+  }
+  async function submitCreatePassport(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await LG_API.post('/api/recovery-passports', Object.fromEntries(fd.entries()));
+      closeModal(); toast('Recovery Passport opened.', 'success');
+      await loadViewData('recovery_passports'); render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function openUpdatePassportModal(pid) {
+    const p = (state.cache.passports || []).find((x) => x.id === pid);
+    if (!p) return;
+    const isSup = state.user.role === 'supplier';
+    const opts = (val, choices) => choices.map(([k, l]) => `<option value="${k}" ${val === k ? 'selected' : ''}>${l}</option>`).join('');
+    const body = `
+      <form id="lrp-upd-form" class="grid-2" style="gap:12px;" onsubmit="window.LG_APP.submitUpdatePassport(event, '${esc(pid)}')">
+        ${!isSup ? `<div class="field" style="grid-column:1/-1;"><label>Overall Status</label><select class="select" name="overall_status">${opts(p.overall_status, [['candidate_found','Candidate found'],['technical_fit_pending','Technical fit pending'],['technical_fit_confirmed','Technical fit confirmed'],['documentation_pending','Documentation pending'],['capacity_unverified','Capacity unverified'],['capacity_confirmed','Capacity confirmed'],['commercial_review_pending','Commercial review pending'],['buyer_approved','Buyer approved'],['not_suitable','Not suitable']])}</select></div>` : ''}
+        ${!isSup ? `<div class="field"><label>Technical Spec</label><select class="select" name="tech_spec_status">${opts(p.tech_spec_status, [['technical_fit_pending','Pending'],['technical_fit_confirmed','Confirmed'],['not_suitable','Failed']])}</select></div>` : ''}
+        ${!isSup ? `<div class="field"><label>Certifications</label><select class="select" name="certification_status">${opts(p.certification_status, [['documentation_pending','Pending'],['verified','Verified'],['not_suitable','Missing']])}</select></div>` : ''}
+        <div class="field"><label>Available Capacity Gate</label><select class="select" name="available_capacity_status">${opts(p.available_capacity_status, [['capacity_unverified','Unverified'],['capacity_confirmed','Confirmed'],['not_suitable','Insufficient']])}</select></div>
+        <div class="field"><label>Confirmed Capacity (${esc(p.unit)})</label><input class="input" type="number" name="confirmed_capacity" value="${esc(p.confirmed_capacity ?? '')}" /></div>
+        <div class="field"><label>Quoted Lead Time (days)</label><input class="input" type="number" name="quoted_lead_time_days" value="${esc(p.quoted_lead_time_days ?? '')}" /></div>
+        <div class="field"><label>MOQ</label><input class="input" type="number" name="moq_value" value="${esc(p.moq_value ?? '')}" /></div>
+        ${!isSup ? `<div class="field"><label>Commercial Gate</label><select class="select" name="commercial_status">${opts(p.commercial_status, [['commercial_review_pending','Review pending'],['verified','Approved'],['not_suitable','Rejected']])}</select></div>` : ''}
+        ${!isSup ? `<div class="field"><label>Buyer Approval</label><select class="select" name="buyer_approval_status">${opts(p.buyer_approval_status, [['pending','Pending'],['buyer_approved','Approved'],['not_suitable','Rejected']])}</select></div>` : ''}
+        <div class="field" style="grid-column:1/-1;"><label>Commercial Terms</label><input class="input" name="commercial_terms" value="${esc(p.commercial_terms || '')}" placeholder="Unit price, payment terms, Incoterms..." /></div>
+        ${!isSup ? `<div class="field" style="grid-column:1/-1;"><label>Assessment Rationale</label><textarea class="textarea" name="rationale">${esc(p.rationale || '')}</textarea></div>` : ''}
+      </form>
+    `;
+    openModal(`Update Recovery Passport — ${esc(p.candidate_supplier_name)}`, body, `<button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Cancel</button><button class="btn btn-primary" type="submit" form="lrp-upd-form">Save Evaluation</button>`, true);
+  }
+  async function submitUpdatePassport(ev, pid) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await LG_API.put(`/api/recovery-passports/${pid}`, Object.fromEntries(fd.entries()));
+      closeModal(); toast('Recovery Passport updated & logged.', 'success');
+      await loadViewData('recovery_passports'); render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function openPublishCapacityModal() {
+    const sups = state.cache.suppliers || [];
+    const body = `
+      <form id="cap-form" class="grid-2" style="gap:12px;" onsubmit="window.LG_APP.submitPublishCapacity(event)">
+        ${state.user.role === 'admin' ? `<div class="field" style="grid-column:1/-1;"><label>Supplier</label><select class="select" name="supplier_id">${sups.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></div>` : ''}
+        <div class="field" style="grid-column:1/-1;"><label>Component / Material *</label><input class="input" name="component_name" required placeholder="e.g. EV-Grade Silicon Electrical Steel" /></div>
+        <div class="field"><label>Stated Available Capacity</label><input class="input" type="number" name="stated_capacity" required /></div>
+        <div class="field"><label>Unit</label><input class="input" name="unit" value="tons/mo" /></div>
+        <div class="field"><label>MOQ</label><input class="input" type="number" name="moq" value="20" /></div>
+        <div class="field"><label>Lead Time (days)</label><input class="input" type="number" name="lead_time_days" value="10" /></div>
+        <div class="field"><label>Visibility</label><select class="select" name="visibility"><option value="network">Authorized Network</option><option value="private">Private (Self/Admin only)</option></select></div>
+        <div class="field"><label>Notes</label><input class="input" name="notes" placeholder="Line window / conditions" /></div>
+      </form>
+    `;
+    openModal('Publish Capacity Offer (Marked Unverified)', body, `<button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Cancel</button><button class="btn btn-primary" type="submit" form="cap-form">Publish Offer</button>`);
+  }
+  async function submitPublishCapacity(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await LG_API.post('/api/capacity-exchange', Object.fromEntries(fd.entries()));
+      closeModal(); toast('Capacity offer published (unverified until buyer confirms).', 'success');
+      await loadViewData('capacity_exchange'); render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function deleteCapacityOffer(oid) {
+    if (!confirm('Remove this capacity offer?')) return;
+    try {
+      await LG_API.del(`/api/capacity-exchange/${oid}`);
+      toast('Capacity offer removed.', 'success');
+      await loadViewData('capacity_exchange'); render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function openAddTaskModal(did) {
+    const body = `
+      <form id="task-form" class="stack" style="gap:12px;" onsubmit="window.LG_APP.submitAddTask(event, '${esc(did)}')">
+        <div class="field"><label>Task Title *</label><input class="input" name="title" required placeholder="e.g. Confirm emergency freight slot" /></div>
+        <div class="grid-2">
+          <div class="field"><label>Owner</label><input class="input" name="owner_name" value="${esc(state.user.full_name)}" /></div>
+          <div class="field"><label>Priority</label><select class="select" name="priority"><option value="critical">Critical</option><option value="high">High</option><option value="medium" selected>Medium</option><option value="low">Low</option></select></div>
+        </div>
+      </form>
+    `;
+    openModal('Add Recovery Action Task', body, `<button class="btn btn-outline" onclick="window.LG_APP.closeModal()">Cancel</button><button class="btn btn-primary" type="submit" form="task-form">Add Task</button>`);
+  }
+  async function submitAddTask(ev, did) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await LG_API.post(`/api/disruptions/${did}/tasks`, Object.fromEntries(fd.entries()));
+      closeModal(); toast('Task added to Recovery Command Center.', 'success');
+      state.cache.commandCenter = await LG_API.get(`/api/disruptions/${did}/command-center`);
+      render(); afterRender('disruptions');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function updateTaskStatus(tid, did, status) {
+    try {
+      await LG_API.put(`/api/tasks/${tid}`, { status });
+      state.cache.commandCenter = await LG_API.get(`/api/disruptions/${did}/command-center`);
+      render(); afterRender('disruptions');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function verifyEvidence(evId, status, sid) {
+    try {
+      await LG_API.put(`/api/evidence/${evId}`, { verification_status: status });
+      toast(`Evidence marked ${status}.`, 'success');
+      openSupplierDetail(sid);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
   document.addEventListener('DOMContentLoaded', boot);
 
   return {
@@ -1053,5 +1297,9 @@ window.LG_APP = (function () {
     openRelationshipFormModal, submitRelationship, deleteRelationship,
     openImportModal, submitImport, verifyEntity, deleteEntity, saveMySupplierProfile, openWeightsModal,
     submitChangePassword, downloadExport, changeAiAnalystCompany,
+    changeDepTarget, submitSimulation, promoteSimulation,
+    createPassport, openCreatePassportModal, submitCreatePassport, openUpdatePassportModal, submitUpdatePassport,
+    openPublishCapacityModal, submitPublishCapacity, deleteCapacityOffer,
+    openAddTaskModal, submitAddTask, updateTaskStatus, verifyEvidence,
   };
 })();

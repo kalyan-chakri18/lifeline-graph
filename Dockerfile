@@ -14,7 +14,7 @@ RUN useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /data \
     && chown -R appuser:appuser /app /data
 
-COPY --chown=appuser:appuser database.py engine.py ai_analyst.py seed_expansion.py server.py schema_postgres_postgis.sql ./
+COPY --chown=appuser:appuser database.py engine.py ai_analyst.py seed_expansion.py migrations.py enterprise.py server.py schema_postgres_postgis.sql ./
 COPY --chown=appuser:appuser static ./static
 
 USER appuser
