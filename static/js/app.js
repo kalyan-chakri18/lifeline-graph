@@ -24,6 +24,7 @@ window.LG_APP = (function () {
     user: null,
     view: 'landing',
     sidebarOpen: false,
+    sidebarCollapsed: false,
     cache: {
       overview: null,
       companies: [],
@@ -126,8 +127,45 @@ window.LG_APP = (function () {
     render();
   }
 
+  function _syncSidebarDom() {
+    const sb = document.querySelector('.sidebar');
+    const bd = document.querySelector('.sidebar-backdrop');
+    if (window.innerWidth <= 860) {
+      document.body.classList.remove('sidebar-collapsed');
+      if (sb) sb.classList.toggle('open', !!state.sidebarOpen);
+      if (bd) bd.classList.toggle('show', !!state.sidebarOpen);
+    } else {
+      state.sidebarOpen = false;
+      if (sb) sb.classList.remove('open');
+      if (bd) bd.classList.remove('show');
+      document.body.classList.toggle('sidebar-collapsed', !!state.sidebarCollapsed);
+    }
+  }
+
+  function toggleSidebar() {
+    if (window.innerWidth <= 860) {
+      state.sidebarOpen = !state.sidebarOpen;
+    } else {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+    }
+    _syncSidebarDom();
+  }
+
+  function closeSidebar() {
+    state.sidebarOpen = false;
+    _syncSidebarDom();
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.sidebarOpen) closeSidebar();
+  });
+  window.addEventListener('resize', () => {
+    if (state.user) _syncSidebarDom();
+  });
+
   async function navigate(viewId) {
     state.sidebarOpen = false;
+    _syncSidebarDom();
     if (window.LG_GRAPH && viewId !== 'graph') LG_GRAPH.cleanup();
     if (viewId === 'landing') { state.view = 'landing'; render(); return; }
     if (!state.user) { openAuthModal('login'); return; }
@@ -409,11 +447,12 @@ window.LG_APP = (function () {
 
     root.innerHTML = `
       <div class="app-shell">
-        <div class="sidebar-backdrop ${state.sidebarOpen ? 'show' : ''}" onclick="window.LG_APP.toggleSidebar()"></div>
+        <div class="sidebar-backdrop ${state.sidebarOpen ? 'show' : ''}" onclick="window.LG_APP.closeSidebar()"></div>
         <aside class="sidebar ${state.sidebarOpen ? 'open' : ''}">
           <div class="sidebar-brand" onclick="window.LG_APP.navigate('landing')" style="cursor:pointer;">
             <div class="brand-logo" style="width:34px;height:34px;">${LG_ICONS('network', 18)}</div>
             <div style="font-weight:800;color:#fff;font-size:15px;letter-spacing:0.03em;">LIFELINE GRAPH<span class="brand-sub" style="font-size:9px;">Resilience Network</span></div>
+            <button type="button" class="sidebar-close-btn" aria-label="Close navigation menu" onclick="event.stopPropagation(); window.LG_APP.closeSidebar()">${LG_ICONS('x', 16)}</button>
           </div>
           <div class="sidebar-role-pill">
             <div class="role-label">${roleTitle}</div>
@@ -430,7 +469,7 @@ window.LG_APP = (function () {
         <div class="main-area">
           <header class="topbar">
             <div class="topbar-left">
-              <button class="btn btn-outline btn-sm mobile-menu-btn" onclick="window.LG_APP.toggleSidebar()">${LG_ICONS('menu', 16)}</button>
+              <button type="button" class="btn btn-outline btn-sm mobile-menu-btn" aria-label="Toggle navigation menu" title="Open / toggle navigation menu" onclick="window.LG_APP.toggleSidebar()">${LG_ICONS('menu', 16)}</button>
               <div>
                 <div class="text-xs text-muted" style="letter-spacing:0.04em;text-transform:uppercase;">${esc(currentItem.section)} / <span style="color:var(--accent);">${esc(currentItem.label)}</span></div>
                 <div class="topbar-title">${currentItem.label}</div>
@@ -1079,6 +1118,24 @@ window.LG_APP = (function () {
           </div>
           ${expectedRole ? `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Portal scope: <strong>${esc(expectedRole.toUpperCase())}</strong> accounts only.</span></div>` : `<div class="alert alert-blue text-xs" style="padding:9px 12px;"><span>Enter your registered email and password. Sessions are PBKDF2-SHA256 authenticated and role-isolated.</span></div>`}
           <button class="btn btn-primary" type="submit">Sign In${roleLabel}</button>
+          <details style="margin-top:4px;border:1px solid var(--border-subtle);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,0.55);">
+            <summary class="text-xs" style="cursor:pointer;font-weight:700;color:var(--accent);">Sample Evaluation Accounts (Click to view emails)</summary>
+            <div class="stack" style="gap:6px;margin-top:8px;">
+              ${[
+                ['admin', 'admin@lifelinegraph.demo', 'Admin Portal'],
+                ['company', 'apex@lifelinegraph.demo', 'Company · Apex Motors'],
+                ['company', 'meridian@lifelinegraph.demo', 'Company · Meridian Aero'],
+                ['supplier', 'bharat@lifelinegraph.demo', 'Supplier · Bharat ElectroSteel'],
+                ['supplier', 'helios@lifelinegraph.demo', 'Supplier · Helios Alloys'],
+              ].map(([rl, em, lbl]) => `
+                <div class="row-between" style="font-size:11.5px;gap:8px;padding:4px 6px;border-radius:6px;background:rgba(30,41,59,0.55);">
+                  <div><strong style="color:#E2E8F0;">${lbl}</strong><div class="mono text-muted" style="font-size:10.5px;">${em}</div></div>
+                  <button type="button" class="btn btn-outline btn-sm" style="padding:3px 8px;font-size:10.5px;" onclick="window.LG_APP.fillLoginEmail('${em}','${rl}')">Fill Email</button>
+                </div>
+              `).join('')}
+              <div class="text-xs text-muted">Passwords are not stored in frontend code. Refer to your evaluation sheet, GitHub README, or Render Environment settings.</div>
+            </div>
+          </details>
         </form>
       ` : tab === 'forgot' ? `
         <div class="stack" style="gap:14px;">
@@ -1468,9 +1525,18 @@ window.LG_APP = (function () {
 
   document.addEventListener('DOMContentLoaded', boot);
 
+  function fillLoginEmail(email, role) {
+    lastAuthEmail = email;
+    openAuthModal('login', role);
+    setTimeout(() => {
+      const pw = document.getElementById('login-pw');
+      if (pw) pw.focus();
+    }, 30);
+  }
+
   return {
     navigate, logout,
-    toggleSidebar: () => { state.sidebarOpen = !state.sidebarOpen; render(); },
+    toggleSidebar, closeSidebar, fillLoginEmail,
     closeModal, openAuthModal, submitLogin, submitRegister,
     simulateFlagshipDisruption, resetDemoScenario, loadDisruptionReport, resolveDisruption,
     findAltsFor, runMatch, toggleCompare, clearCompare: () => { state.compareIds = []; render(); }, openCompareModal,

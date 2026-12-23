@@ -97,10 +97,46 @@ html, body {
   color: var(--text-secondary) !important;
 }
 
-/* Application Shell */
+/* Application Shell + Guaranteed High-Z-Index Sidebar Drawer (above Leaflet 400-650) */
 .sidebar {
   background: var(--bg-secondary) !important;
   border-right: 1px solid var(--border-subtle) !important;
+  z-index: 1200 !important;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+.sidebar-backdrop {
+  z-index: 1100 !important;
+}
+.sidebar-close-btn {
+  display: none;
+  margin-left: auto;
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.sidebar-close-btn:hover { color: #FFFFFF; background: rgba(148, 163, 184, 0.14); }
+.mobile-menu-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 40;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+@media (min-width: 861px) {
+  body.sidebar-collapsed .sidebar { transform: translateX(-100%) !important; }
+  body.sidebar-collapsed .main-area { margin-left: 0 !important; }
+}
+@media (max-width: 860px) {
+  .sidebar { transform: translateX(-100%) !important; }
+  .sidebar.open { transform: translateX(0) !important; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6) !important; }
+  .sidebar.open .sidebar-close-btn { display: inline-flex !important; }
+  .sidebar-backdrop.show { display: block !important; }
+  .main-area { margin-left: 0 !important; }
 }
 .sidebar-brand {
   border-bottom: 1px solid var(--border-subtle) !important;
