@@ -540,11 +540,13 @@ class LifelineHandler(BaseHTTPRequestHandler):
         return vals[0] if vals else default
 
     def _load_all(self, conn):
-        now = _time.time()
-        with _CACHE_LOCK:
-            if _SNAPSHOT_CACHE["data"] is not None and _SNAPSHOT_CACHE["version"] == _CACHE_VERSION and (now - _SNAPSHOT_CACHE["ts"]) < CACHE_TTL_SECONDS:
-                _bump_metric("cache_hits")
-                return _SNAPSHOT_CACHE["data"]
+        # Never serve pre-write cached snapshot inside a request that has already mutated DB rows!
+        if conn.total_changes == 0:
+            now = _time.time()
+            with _CACHE_LOCK:
+                if _SNAPSHOT_CACHE["data"] is not None and _SNAPSHOT_CACHE["version"] == _CACHE_VERSION and (now - _SNAPSHOT_CACHE["ts"]) < CACHE_TTL_SECONDS:
+                    _bump_metric("cache_hits")
+                    return _SNAPSHOT_CACHE["data"]
         _bump_metric("cache_misses")
         companies = [hydrate_company(r) for r in conn.execute("SELECT * FROM companies ORDER BY name").fetchall()]
         suppliers = [hydrate_supplier(r) for r in conn.execute("SELECT * FROM suppliers ORDER BY name").fetchall()]
@@ -559,10 +561,11 @@ class LifelineHandler(BaseHTTPRequestHandler):
             disruptions.append(d)
         enquiries = [dict(r) for r in conn.execute("SELECT * FROM enquiries ORDER BY created_at DESC").fetchall()]
         bundle = (companies, suppliers, relationships, disruptions, enquiries)
-        with _CACHE_LOCK:
-            _SNAPSHOT_CACHE["version"] = _CACHE_VERSION
-            _SNAPSHOT_CACHE["ts"] = now
-            _SNAPSHOT_CACHE["data"] = bundle
+        if conn.total_changes == 0:
+            with _CACHE_LOCK:
+                _SNAPSHOT_CACHE["version"] = _CACHE_VERSION
+                _SNAPSHOT_CACHE["ts"] = _time.time()
+                _SNAPSHOT_CACHE["data"] = bundle
         return bundle
 
     def _enrich_disruption(self, d, companies_by_id, suppliers_by_id, relationships, all_suppliers):
