@@ -11,6 +11,7 @@ Includes:
 import json
 import math
 import re
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -37,12 +38,22 @@ def _safe_json_loads(value: Any, default: Any):
         return default
 
 
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s\.\-]")
+_STOP_WORDS = frozenset({"of", "the", "and", "for", "with", "grade", "type", "in", "to", "a"})
+
+
+@lru_cache(maxsize=4096)
+def _tokenize_cached(text: str) -> frozenset:
+    if not text:
+        return frozenset()
+    clean = _NON_ALNUM_RE.sub(" ", text.lower())
+    return frozenset(t for t in clean.split() if len(t) > 1 and t not in _STOP_WORDS)
+
+
 def _tokenize(text: str) -> set:
     if not text:
         return set()
-    clean = re.sub(r"[^a-z0-9\s\.\-]", " ", str(text).lower())
-    stop = {"of", "the", "and", "for", "with", "grade", "type", "in", "to", "a"}
-    return {t for t in clean.split() if len(t) > 1 and t not in stop}
+    return set(_tokenize_cached(str(text)))
 
 
 # Synonym expansion for lightweight semantic material matching
@@ -60,13 +71,20 @@ SYNONYM_GROUPS = [
 ]
 
 
-def _expanded_tokens(text: str) -> set:
-    toks = _tokenize(text)
+@lru_cache(maxsize=4096)
+def _expanded_tokens_cached(text: str) -> frozenset:
+    toks = _tokenize_cached(text)
     expanded = set(toks)
     for grp in SYNONYM_GROUPS:
         if toks & grp:
             expanded |= grp
-    return expanded
+    return frozenset(expanded)
+
+
+def _expanded_tokens(text: str) -> set:
+    if not text:
+        return set()
+    return set(_expanded_tokens_cached(str(text)))
 
 
 def hydrate_company(row) -> Dict[str, Any]:

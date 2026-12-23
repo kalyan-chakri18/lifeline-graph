@@ -2,6 +2,9 @@
 window.LG_API = (function () {
   const TOKEN_KEY = 'lifeline_graph_token';
 
+  const REQUEST_TIMEOUT_MS = 15000;
+  const inflightGets = new Map();
+
   function getToken() {
     try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
   }
@@ -12,31 +15,79 @@ window.LG_API = (function () {
     } catch {}
   }
 
+  async function _fetchWithTimeout(url, init, timeoutMs = REQUEST_TIMEOUT_MS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, Object.assign({}, init, { signal: ctrl.signal }));
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function request(path, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
     const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
     const token = getToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
-    const res = await fetch(path, {
-      method: options.method || 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
-
-    const contentType = res.headers.get('content-type') || '';
-    const payload = contentType.includes('application/json') ? await res.json() : await res.text();
-    if (!res.ok) {
-      const msg = (payload && payload.error) ? payload.error : `Request failed (${res.status})`;
-      throw new Error(msg);
+    // Deduplicate concurrent identical GET requests so UI never piles up duplicate calls
+    const dedupeKey = method === 'GET' ? `${token}:${path}` : null;
+    if (dedupeKey && inflightGets.has(dedupeKey)) {
+      return inflightGets.get(dedupeKey);
     }
-    return payload;
+
+    const exec = async () => {
+      let lastErr = null;
+      const maxAttempts = method === 'GET' ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const res = await _fetchWithTimeout(path, {
+            method,
+            headers,
+            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+          });
+          if (method === 'GET' && attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          const contentType = res.headers.get('content-type') || '';
+          const payload = contentType.includes('application/json') ? await res.json() : await res.text();
+          if (!res.ok) {
+            const msg = (payload && payload.error) ? payload.error : `Request failed (${res.status})`;
+            throw new Error(msg);
+          }
+          return payload;
+        } catch (err) {
+          lastErr = err;
+          if (method === 'GET' && attempt === 0 && !String(err.message || '').includes('timed out')) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastErr;
+    };
+
+    const p = exec();
+    if (dedupeKey) {
+      inflightGets.set(dedupeKey, p);
+      p.finally(() => inflightGets.delete(dedupeKey));
+    }
+    return p;
   }
 
   async function download(path, filename) {
     const headers = {};
     const token = getToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(path, { method: 'GET', headers });
+    const res = await _fetchWithTimeout(path, { method: 'GET', headers }, 30000);
     if (!res.ok) {
       let msg = `Download failed (${res.status})`;
       try { const j = await res.json(); if (j && j.error) msg = j.error; } catch {}

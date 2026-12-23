@@ -8,6 +8,7 @@ Default port: 8080
 """
 
 import csv
+import gzip
 import hashlib
 import hmac
 import io
@@ -18,6 +19,7 @@ import re
 import secrets
 import smtplib
 import sys
+import threading
 import traceback
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
@@ -154,47 +156,188 @@ def parse_bool(val: Optional[str]) -> bool:
     return str(val or "").lower() in ("1", "true", "yes")
 
 
+# Performance, Concurrency & Queue Tuning
+MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES") or (2 * 1024 * 1024))
+MAX_CONCURRENT_REQUESTS = int(os.environ.get("MAX_CONCURRENT_REQUESTS") or 64)
+REQUEST_QUEUE_SIZE = int(os.environ.get("REQUEST_QUEUE_SIZE") or 128)
+SOCKET_TIMEOUT_SECONDS = float(os.environ.get("SOCKET_TIMEOUT_SECONDS") or 15.0)
+CACHE_TTL_SECONDS = float(os.environ.get("CACHE_TTL_SECONDS") or 30.0)
+SLOW_REQUEST_MS = float(os.environ.get("SLOW_REQUEST_MS") or 300.0)
+
+_STARTED_AT = _time.time()
+_CONCURRENCY_SEM = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+_CACHE_LOCK = threading.RLock()
+_CACHE_VERSION = 0
+_SNAPSHOT_CACHE: Dict[str, Any] = {"version": -1, "ts": 0.0, "data": None}
+_COMPUTE_CACHE: Dict[str, Any] = {}  # key -> (version, ts, value)
+_STATIC_CACHE: Dict[str, Any] = {}   # path -> (mtime, raw_bytes, gz_bytes, etag, ctype)
+
+_METRICS_LOCK = threading.Lock()
+_METRICS: Dict[str, Any] = {
+    "total_requests": 0,
+    "inflight": 0,
+    "peak_inflight": 0,
+    "errors_5xx": 0,
+    "rejected_503": 0,
+    "slow_requests": 0,
+    "cache_hits": 0,
+    "cache_misses": 0,
+    "total_latency_ms": 0.0,
+    "last_cleanup_at": None,
+}
+
+
+def _bump_metric(key: str, inc: float = 1):
+    with _METRICS_LOCK:
+        _METRICS[key] = _METRICS.get(key, 0) + inc
+
+
+def _invalidate_cache():
+    global _CACHE_VERSION
+    with _CACHE_LOCK:
+        _CACHE_VERSION += 1
+        _SNAPSHOT_CACHE["data"] = None
+        _COMPUTE_CACHE.clear()
+
+
+def _cache_get(key: str):
+    now = _time.time()
+    with _CACHE_LOCK:
+        entry = _COMPUTE_CACHE.get(key)
+        if entry and entry[0] == _CACHE_VERSION and (now - entry[1]) < CACHE_TTL_SECONDS:
+            _bump_metric("cache_hits")
+            return entry[2]
+    _bump_metric("cache_misses")
+    return None
+
+
+def _cache_set(key: str, value: Any):
+    with _CACHE_LOCK:
+        if len(_COMPUTE_CACHE) > 256:
+            _COMPUTE_CACHE.clear()
+        _COMPUTE_CACHE[key] = (_CACHE_VERSION, _time.time(), value)
+
+
+def _cleanup_stale_state(conn=None):
+    """Prune expired rate-limit entries, sessions, and reset tokens to prevent memory/DB bloat."""
+    now = _time.time()
+    stale_login = [k for k, (_, unlock) in list(_LOGIN_FAILS.items()) if unlock and now > unlock + 300]
+    for k in stale_login:
+        _LOGIN_FAILS.pop(k, None)
+    stale_reset = [k for k, hits in list(_RESET_REQS.items()) if not hits or (now - hits[-1]) > _RESET_WINDOW_SECONDS]
+    for k in stale_reset:
+        _RESET_REQS.pop(k, None)
+    if conn is not None:
+        now_iso = utc_now()
+        try:
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso,))
+            conn.execute("DELETE FROM password_reset_tokens WHERE expires_at < ? OR used = 1", (now_iso,))
+            conn.commit()
+        except Exception:
+            pass
+    with _METRICS_LOCK:
+        _METRICS["last_cleanup_at"] = utc_now()
+
+
+class LifelineHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = REQUEST_QUEUE_SIZE
+
+
 class LifelineHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+    timeout = SOCKET_TIMEOUT_SECONDS
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(SOCKET_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def _safe_write(self, body: bytes):
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     def log_message(self, format, *args):
-        # Clean concise log
+        # Suppress noisy static-asset stdout churn; keep API logs concise
+        if args and isinstance(args[0], str) and args[0].startswith("GET /api/health"):
+            return
         sys.stdout.write(f"[LIFELINE] {self.address_string()} - {format % args}\n")
 
     # ------------------------------------------------------------------
-    # Response helpers
+    # Response helpers (with gzip compression + Server-Timing header)
     # ------------------------------------------------------------------
-    def _send_json(self, data: Any, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-        self.end_headers()
-        self.wfile.write(body)
+    def _send_json(self, data: Any, status: int = 200, extra_headers: Optional[Dict[str, str]] = None):
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        use_gz = len(raw) > 512 and self._accepts_gzip()
+        body = gzip.compress(raw, compresslevel=5) if use_gz else raw
+        t0 = getattr(self, "_req_t0", None)
+        if status >= 500:
+            _bump_metric("errors_5xx")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            if t0 is not None:
+                dur = (_time.perf_counter() - t0) * 1000.0
+                self.send_header("Server-Timing", f"app;dur={dur:.1f}")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+            self.end_headers()
+            self._safe_write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = 200, filename: Optional[str] = None):
-        body = text.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
-        self.end_headers()
-        self.wfile.write(body)
+        raw = text.encode("utf-8")
+        use_gz = len(raw) > 512 and self._accepts_gzip()
+        body = gzip.compress(raw, compresslevel=5) if use_gz else raw
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+            self.end_headers()
+            self._safe_write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
+        if length < 0:
+            raise ValueError("Negative Content-Length header")
+        if length > MAX_BODY_BYTES:
+            raise OverflowError(f"Request body exceeds limit ({MAX_BODY_BYTES // 1024} KB)")
         if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
@@ -248,41 +391,68 @@ class LifelineHandler(BaseHTTPRequestHandler):
         return token
 
     # ------------------------------------------------------------------
-    # Static File Serving
+    # Static File Serving (Cached + Pre-Gzipped + ETag 304)
     # ------------------------------------------------------------------
     def _serve_static(self, path: str):
         clean_path = unquote(path).split("?")[0]
-        if clean_path in ("/", ""):
-            rel = "index.html"
-        else:
-            rel = clean_path.lstrip("/")
+        rel = "index.html" if clean_path in ("/", "") else clean_path.lstrip("/")
         target = os.path.normpath(os.path.join(STATIC_DIR, rel))
         if not target.startswith(os.path.normpath(STATIC_DIR)):
             self._send_json({"error": "Forbidden"}, 403)
             return
         if not os.path.isfile(target):
-            # SPA fallback
             target = os.path.join(STATIC_DIR, "index.html")
             if not os.path.isfile(target):
                 self._send_json({"error": "Static assets not found"}, 404)
                 return
-        ctype, _ = mimetypes.guess_type(target)
-        if target.endswith(".js"):
-            ctype = "application/javascript; charset=utf-8"
-        elif target.endswith(".css"):
-            ctype = "text/css; charset=utf-8"
-        elif target.endswith(".html"):
-            ctype = "text/html; charset=utf-8"
-        elif target.endswith(".svg"):
-            ctype = "image/svg+xml"
-        with open(target, "rb") as f:
-            data = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(data)
+        mtime = os.path.getmtime(target)
+        cached = _STATIC_CACHE.get(target)
+        if not cached or cached[0] != mtime:
+            ctype, _ = mimetypes.guess_type(target)
+            if target.endswith(".js"):
+                ctype = "application/javascript; charset=utf-8"
+            elif target.endswith(".css"):
+                ctype = "text/css; charset=utf-8"
+            elif target.endswith(".html"):
+                ctype = "text/html; charset=utf-8"
+            elif target.endswith(".svg"):
+                ctype = "image/svg+xml"
+            else:
+                ctype = ctype or "application/octet-stream"
+            with open(target, "rb") as f:
+                raw = f.read()
+            gz = gzip.compress(raw, compresslevel=5) if len(raw) > 512 and (ctype.startswith("text/") or "javascript" in ctype or "svg" in ctype) else None
+            etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+            cached = (mtime, raw, gz, etag, ctype)
+            _STATIC_CACHE[target] = cached
+        _, raw, gz, etag, ctype = cached
+        is_html = target.endswith(".html")
+        cache_hdr = "no-cache" if is_html else "public, max-age=300"
+        if self.headers.get("If-None-Match") == etag:
+            try:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_hdr)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+        use_gz = gz is not None and self._accepts_gzip()
+        body = gz if use_gz else raw
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_hdr)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self._safe_write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     # ------------------------------------------------------------------
     # HTTP Methods Router
@@ -294,48 +464,54 @@ class LifelineHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         self.end_headers()
 
-    def do_GET(self):
+    def _handle_safe(self, method: str):
+        self._req_t0 = _time.perf_counter()
+        if not _CONCURRENCY_SEM.acquire(timeout=2.0):
+            _bump_metric("rejected_503")
+            self._send_json({"error": "Server busy — please retry shortly."}, 503, {"Retry-After": "2"})
+            return
+        with _METRICS_LOCK:
+            _METRICS["inflight"] += 1
+            if _METRICS["inflight"] > _METRICS["peak_inflight"]:
+                _METRICS["peak_inflight"] = _METRICS["inflight"]
+            _METRICS["total_requests"] += 1
+            req_num = _METRICS["total_requests"]
         try:
-            self._dispatch("GET")
+            self._dispatch(method, periodic_cleanup=(req_num % 250 == 0))
+        except OverflowError as e:
+            self._send_json({"error": str(e)}, 413)
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body"}, 400)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
         except Exception as e:
             traceback.print_exc()
             self._send_json({"error": str(e)}, 500)
+        finally:
+            dur = (_time.perf_counter() - self._req_t0) * 1000.0
+            with _METRICS_LOCK:
+                _METRICS["inflight"] = max(0, _METRICS["inflight"] - 1)
+                _METRICS["total_latency_ms"] += dur
+                if dur > SLOW_REQUEST_MS:
+                    _METRICS["slow_requests"] += 1
+            _CONCURRENCY_SEM.release()
+
+    def do_GET(self):
+        self._handle_safe("GET")
 
     def do_POST(self):
-        try:
-            self._dispatch("POST")
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON body"}, 400)
-        except Exception as e:
-            traceback.print_exc()
-            self._send_json({"error": str(e)}, 500)
+        self._handle_safe("POST")
 
     def do_PUT(self):
-        try:
-            self._dispatch("PUT")
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON body"}, 400)
-        except Exception as e:
-            traceback.print_exc()
-            self._send_json({"error": str(e)}, 500)
+        self._handle_safe("PUT")
 
     def do_PATCH(self):
-        try:
-            self._dispatch("PATCH")
-        except json.JSONDecodeError:
-            self._send_json({"error": "Invalid JSON body"}, 400)
-        except Exception as e:
-            traceback.print_exc()
-            self._send_json({"error": str(e)}, 500)
+        self._handle_safe("PATCH")
 
     def do_DELETE(self):
-        try:
-            self._dispatch("DELETE")
-        except Exception as e:
-            traceback.print_exc()
-            self._send_json({"error": str(e)}, 500)
+        self._handle_safe("DELETE")
 
-    def _dispatch(self, method: str):
+    def _dispatch(self, method: str, periodic_cleanup: bool = False):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query)
@@ -346,7 +522,13 @@ class LifelineHandler(BaseHTTPRequestHandler):
 
         conn = get_conn()
         try:
+            changes_before = conn.total_changes
             self._route_api(conn, method, path, qs)
+            # Automatically invalidate read cache whenever ANY API write mutates DB rows
+            if method != "GET" and conn.total_changes > changes_before:
+                _invalidate_cache()
+            if periodic_cleanup:
+                _cleanup_stale_state(conn)
         except (ValueError, TypeError, KeyError) as e:
             conn.rollback()
             self._send_json({"error": f"Invalid input: {e}"}, 400)
@@ -358,6 +540,12 @@ class LifelineHandler(BaseHTTPRequestHandler):
         return vals[0] if vals else default
 
     def _load_all(self, conn):
+        now = _time.time()
+        with _CACHE_LOCK:
+            if _SNAPSHOT_CACHE["data"] is not None and _SNAPSHOT_CACHE["version"] == _CACHE_VERSION and (now - _SNAPSHOT_CACHE["ts"]) < CACHE_TTL_SECONDS:
+                _bump_metric("cache_hits")
+                return _SNAPSHOT_CACHE["data"]
+        _bump_metric("cache_misses")
         companies = [hydrate_company(r) for r in conn.execute("SELECT * FROM companies ORDER BY name").fetchall()]
         suppliers = [hydrate_supplier(r) for r in conn.execute("SELECT * FROM suppliers ORDER BY name").fetchall()]
         relationships = [dict(r) for r in conn.execute("SELECT * FROM relationships ORDER BY created_at DESC").fetchall()]
@@ -370,7 +558,12 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 d["affected_materials"] = []
             disruptions.append(d)
         enquiries = [dict(r) for r in conn.execute("SELECT * FROM enquiries ORDER BY created_at DESC").fetchall()]
-        return companies, suppliers, relationships, disruptions, enquiries
+        bundle = (companies, suppliers, relationships, disruptions, enquiries)
+        with _CACHE_LOCK:
+            _SNAPSHOT_CACHE["version"] = _CACHE_VERSION
+            _SNAPSHOT_CACHE["ts"] = now
+            _SNAPSHOT_CACHE["data"] = bundle
+        return bundle
 
     def _enrich_disruption(self, d, companies_by_id, suppliers_by_id, relationships, all_suppliers):
         comp = companies_by_id.get(d["company_id"])
@@ -397,9 +590,74 @@ class LifelineHandler(BaseHTTPRequestHandler):
     # API Routes
     # ------------------------------------------------------------------
     def _route_api(self, conn, method: str, path: str, qs: dict):
-        # Health
+        # Health (with DB ping, uptime, queue & concurrency status)
         if path == "/api/health" and method == "GET":
-            self._send_json({"status": "ok", "service": "LIFELINE GRAPH API", "version": "1.0.0", "sample_data_mode": True})
+            try:
+                conn.execute("SELECT 1").fetchone()
+                db_ok = True
+            except Exception:
+                db_ok = False
+            with _METRICS_LOCK:
+                inflight = _METRICS["inflight"]
+            self._send_json({
+                "status": "ok" if db_ok else "degraded",
+                "service": "LIFELINE GRAPH API",
+                "version": "4.1.0",
+                "sample_data_mode": True,
+                "db_ok": db_ok,
+                "uptime_sec": round(_time.time() - _STARTED_AT, 1),
+                "inflight_requests": inflight,
+                "max_concurrent": MAX_CONCURRENT_REQUESTS,
+                "queue_size": REQUEST_QUEUE_SIZE,
+            }, 200 if db_ok else 503)
+            return
+
+        # Admin-only live performance & queue diagnostics
+        if path == "/api/diagnostics/perf" and method == "GET":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            from database import DB_PATH
+            db_bytes = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+            wal_path = DB_PATH + "-wal"
+            wal_bytes = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+            with _METRICS_LOCK:
+                m = dict(_METRICS)
+            reqs = max(1, m["total_requests"])
+            lookups = max(1, m["cache_hits"] + m["cache_misses"])
+            self._send_json({
+                "uptime_sec": round(_time.time() - _STARTED_AT, 1),
+                "requests": {
+                    "total": m["total_requests"],
+                    "inflight": m["inflight"],
+                    "peak_inflight": m["peak_inflight"],
+                    "errors_5xx": m["errors_5xx"],
+                    "rejected_503": m["rejected_503"],
+                    "slow_gt_300ms": m["slow_requests"],
+                    "avg_latency_ms": round(m["total_latency_ms"] / reqs, 2),
+                },
+                "cache": {
+                    "version": _CACHE_VERSION,
+                    "ttl_sec": CACHE_TTL_SECONDS,
+                    "hits": m["cache_hits"],
+                    "misses": m["cache_misses"],
+                    "hit_rate_pct": round((m["cache_hits"] / lookups) * 100.0, 1),
+                    "compute_entries": len(_COMPUTE_CACHE),
+                    "static_entries": len(_STATIC_CACHE),
+                },
+                "concurrency": {
+                    "max_concurrent": MAX_CONCURRENT_REQUESTS,
+                    "queue_size": REQUEST_QUEUE_SIZE,
+                    "socket_timeout_sec": SOCKET_TIMEOUT_SECONDS,
+                    "max_body_bytes": MAX_BODY_BYTES,
+                },
+                "database": {
+                    "path": os.path.basename(DB_PATH),
+                    "size_kb": round(db_bytes / 1024.0, 1),
+                    "wal_size_kb": round(wal_bytes / 1024.0, 1),
+                },
+                "last_cleanup_at": m["last_cleanup_at"],
+            })
             return
 
         # Public read-only synthetic demo map preview (no private user/email/enquiry data exposed)
@@ -768,15 +1026,38 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn)
             if not user:
                 return
+            ck = f"overview:{user['role']}:{user.get('entity_id') or ''}"
+            cached = _cache_get(ck)
+            if cached is not None:
+                self._send_json(cached)
+                return
             companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
             companies_by_id = {c["id"]: c for c in companies}
             suppliers_by_id = {s["id"]: s for s in suppliers}
-            crit_list = [compute_supplier_criticality(s, relationships, suppliers, companies_by_id) for s in suppliers]
+            crit_key = "crit_list:all"
+            crit_list = _cache_get(crit_key)
+            if crit_list is None:
+                crit_list = sorted(
+                    [compute_supplier_criticality(s, relationships, suppliers, companies_by_id) for s in suppliers],
+                    key=lambda x: -x["criticality_score"],
+                )
+                _cache_set(crit_key, crit_list)
             critical_suppliers = [c for c in crit_list if c["tier"] in ("very_high", "high")]
             scoped_cid = user["entity_id"] if user["role"] == "company" else None
-            vuln = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=scoped_cid)
-            dupes = detect_duplicates(suppliers) if user["role"] == "admin" else []
-            recent_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 12").fetchall()] if user["role"] == "admin" else []
+            vuln_key = f"vuln:{scoped_cid or 'network'}"
+            vuln = _cache_get(vuln_key)
+            if vuln is None:
+                vuln = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=scoped_cid)
+                _cache_set(vuln_key, vuln)
+            if user["role"] == "admin":
+                dupes = _cache_get("dupes:all")
+                if dupes is None:
+                    dupes = detect_duplicates(suppliers)
+                    _cache_set("dupes:all", dupes)
+                recent_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 12").fetchall()]
+            else:
+                dupes = []
+                recent_logs = []
             pending_c = sum(1 for c in companies if c["verification_status"] == "pending")
             pending_s = sum(1 for s in suppliers if s["verification_status"] == "pending")
             open_disruptions = [
@@ -793,7 +1074,7 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 )
             ]
 
-            self._send_json({
+            payload = {
                 "stats": {
                     "total_companies": len(companies),
                     "total_suppliers": len(suppliers),
@@ -817,8 +1098,10 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 "criticality_distribution": vuln["criticality_distribution"],
                 "open_disruptions": open_disruptions,
                 "recent_activities": recent_logs,
-                "top_critical_suppliers": sorted(crit_list, key=lambda x: -x["criticality_score"])[:5],
-            })
+                "top_critical_suppliers": crit_list[:5],
+            }
+            _cache_set(ck, payload)
+            self._send_json(payload)
             return
 
         # ---------------- COMPANIES ----------------
@@ -2433,10 +2716,14 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn, ["admin", "company"])
             if not user:
                 return
-            companies, suppliers, relationships, _, _ = self._load_all(conn)
-            comp_map = {c["id"]: c for c in companies}
-            items = [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers]
-            items.sort(key=lambda x: -x["criticality_score"])
+            ck = "crit_list:all"
+            items = _cache_get(ck)
+            if items is None:
+                companies, suppliers, relationships, _, _ = self._load_all(conn)
+                comp_map = {c["id"]: c for c in companies}
+                items = [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers]
+                items.sort(key=lambda x: -x["criticality_score"])
+                _cache_set(ck, items)
             self._send_json({
                 "methodology": (
                     "Composite criticality score (0-100): Dependent companies (25%), Single-source share (25%), "
@@ -2451,9 +2738,13 @@ class LifelineHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
-            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
-            rep = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid)
-            rep["separated_v2"] = compute_separated_vulnerability(companies, suppliers, relationships, disruptions, company_id=cid)
+            ck = f"vuln_full:{cid or 'network'}"
+            rep = _cache_get(ck)
+            if rep is None:
+                companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+                rep = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid)
+                rep["separated_v2"] = compute_separated_vulnerability(companies, suppliers, relationships, disruptions, company_id=cid)
+                _cache_set(ck, rep)
             self._send_json(rep)
             return
 
@@ -2473,6 +2764,11 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn)
             if not user:
                 return
+            ck = f"graph_metrics:{user['role']}:{user.get('entity_id') or ''}"
+            cached = _cache_get(ck)
+            if cached is not None:
+                self._send_json(cached)
+                return
             companies, suppliers, relationships, _, _ = self._load_all(conn)
             sub_tier_links = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
             if user["role"] == "company" and user.get("entity_id"):
@@ -2487,7 +2783,9 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 linked_comps = {r["company_id"] for r in relationships}
                 suppliers = [s for s in suppliers if s["id"] == sid]
                 companies = [c for c in companies if c["id"] in linked_comps]
-            self._send_json(compute_graph_analytics(companies, suppliers, relationships, sub_tier_links))
+            res = compute_graph_analytics(companies, suppliers, relationships, sub_tier_links)
+            _cache_set(ck, res)
+            self._send_json(res)
             return
 
         # ---------------- BLAST-RADIUS CASCADING SIMULATOR ----------------
@@ -2550,6 +2848,11 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn, ["admin", "company"])
             if not user:
                 return
+            ck = f"dq:{user['role']}:{user.get('entity_id') or ''}"
+            cached = _cache_get(ck)
+            if cached is not None:
+                self._send_json(cached)
+                return
             companies, suppliers, relationships, _, _ = self._load_all(conn)
             ev_rows = [dict(r) for r in conn.execute("SELECT * FROM supplier_evidence").fetchall()]
             sub_tier_links = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
@@ -2560,7 +2863,9 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 sids = {r["supplier_id"] for r in relationships}
                 suppliers = [s for s in suppliers if s["id"] in sids]
                 ev_rows = [e for e in ev_rows if e["supplier_id"] in sids]
-            self._send_json(compute_data_quality_report(companies, suppliers, relationships, ev_rows, sub_tier_links))
+            res = compute_data_quality_report(companies, suppliers, relationships, ev_rows, sub_tier_links)
+            _cache_set(ck, res)
+            self._send_json(res)
             return
 
         # ---------------- NETWORK GRAPH ----------------
@@ -2568,11 +2873,19 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn)
             if not user:
                 return
+            cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
+            show_alts = parse_bool(self._q(qs, "show_alternatives", "true"))
+            q_mat = (self._q(qs, "material") or "").strip().lower()
+            q_geo = (self._q(qs, "geo") or "").strip().lower()
+            q_risk = (self._q(qs, "risk") or "").strip().lower()
+            gck = f"graph:{cid or 'all'}:{show_alts}:{q_mat}:{q_geo}:{q_risk}"
+            cached_g = _cache_get(gck)
+            if cached_g is not None:
+                self._send_json(cached_g)
+                return
             companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
             comp_map = {c["id"]: c for c in companies}
             sup_map = {s["id"]: s for s in suppliers}
-            cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
-            show_alts = parse_bool(self._q(qs, "show_alternatives", "true"))
 
             nodes = []
             edges = []
@@ -2693,13 +3006,15 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 nodes = [n for n in nodes if n["id"] in keep_sup]
                 edges = [e for e in edges if e["source"] in keep_sup and e["target"] in keep_sup]
 
-            self._send_json({
+            graph_payload = {
                 "nodes": nodes,
                 "edges": edges,
                 "active_disruptions": active_dis,
                 "analytics_summary": ga["summary"],
                 "methodology": ga["methodology"],
-            })
+            }
+            _cache_set(gck, graph_payload)
+            self._send_json(graph_payload)
             return
 
         # ---------------- MAP DATA ----------------
@@ -2707,24 +3022,39 @@ class LifelineHandler(BaseHTTPRequestHandler):
             user = self._require_auth(conn)
             if not user:
                 return
+            ck = "map_data:all"
+            cached = _cache_get(ck)
+            if cached is not None:
+                self._send_json(cached)
+                return
             companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
             comp_map = {c["id"]: c for c in companies}
             sup_map = {s["id"]: s for s in suppliers}
+            crit_list = _cache_get("crit_list:all")
+            if crit_list is None:
+                crit_list = sorted(
+                    [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers],
+                    key=lambda x: -x["criticality_score"],
+                )
+                _cache_set("crit_list:all", crit_list)
+            crit_by_id = {c["supplier_id"]: c for c in crit_list}
             enriched_suppliers = []
             for s in suppliers:
-                crit = compute_supplier_criticality(s, relationships, suppliers, comp_map)
+                crit = crit_by_id[s["id"]]
                 es = dict(s)
                 es["criticality_score"] = crit["criticality_score"]
                 es["criticality_tier"] = crit["tier"]
                 es["criticality_level"] = crit["level"]
                 es["dependent_companies_count"] = crit["dependent_companies_count"]
                 enriched_suppliers.append(es)
-            self._send_json({
+            payload = {
                 "companies": companies,
                 "suppliers": enriched_suppliers,
                 "relationships": relationships,
                 "disruptions": [self._enrich_disruption(d, comp_map, sup_map, relationships, suppliers) for d in disruptions if d["status"] != "resolved"],
-            })
+            }
+            _cache_set(ck, payload)
+            self._send_json(payload)
             return
 
         # ---------------- AUDIT LOGS & EXPORTS ----------------
@@ -2859,13 +3189,16 @@ def run_server():
     try:
         seed_expansion(conn)
         run_migrations(conn)
+        _cleanup_stale_state(conn)
     finally:
         conn.close()
-    server = ThreadingHTTPServer((HOST, PORT), LifelineHandler)
+    server = LifelineHTTPServer((HOST, PORT), LifelineHandler)
     print(f"""
 ============================================================
-  LIFELINE GRAPH — Supply Chain Resilience Platform
+  LIFELINE GRAPH v4.1 — High-Performance Resilience Server
   Listening on:      http://{HOST}:{PORT}
+  Accept Queue:      {REQUEST_QUEUE_SIZE} | Max Concurrent: {MAX_CONCURRENT_REQUESTS}
+  Socket Timeout:    {SOCKET_TIMEOUT_SECONDS}s | Cache TTL: {CACHE_TTL_SECONDS}s | Gzip: ON
   Passwordless Demo: {'ENABLED (ALLOW_DEMO_LOGIN=true)' if ALLOW_DEMO_LOGIN else 'DISABLED (Strict auth enforced)'}
   CORS Origin:       {ALLOWED_ORIGIN}
 ============================================================

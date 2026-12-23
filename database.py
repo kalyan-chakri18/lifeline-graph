@@ -46,7 +46,11 @@ def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA cache_size = -16000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA mmap_size = 67108864")
     return conn
 
 
@@ -54,6 +58,7 @@ def init_db(reset: bool = False):
     if reset and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
     conn = get_conn()
+    conn.execute("PRAGMA journal_mode = WAL")
     cur = conn.cursor()
 
     cur.executescript(
