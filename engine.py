@@ -196,6 +196,7 @@ def find_alternative_suppliers(
     target_spec: Any = None,
     only_verified: bool = False,
     min_product_score: float = 35.0,
+    enforce_constraints: bool = False,
 ) -> List[Dict[str, Any]]:
     exclude_supplier_ids = exclude_supplier_ids or set()
     req = (company.get("monthly_requirements") or {}).get(material_name, {})
@@ -398,6 +399,39 @@ def find_alternative_suppliers(
         else:
             suitability = "Conditional / Partial"
 
+        # Mandatory constraint check (strict rejection when requested)
+        constraint_failures: List[str] = []
+        if op_status in ("inactive", "disrupted"):
+            constraint_failures.append(f"Operational status is {op_status.upper()}")
+        if req_certs_set and not req_certs_set.issubset(sup_certs):
+            constraint_failures.append(f"Missing mandatory cert(s): {', '.join(sorted(req_certs_set - sup_certs))}")
+        if enforce_constraints and constraint_failures:
+            continue
+
+        # 8-stage qualification eligibility status (strictly separates similarity from verified eligibility)
+        declared_cap = sup.get("production_capacity")
+        avail_cap = sup.get("monthly_supply_capacity")
+        committed_cap = sup.get("committed_capacity")
+        reserved_cap = sup.get("reserved_capacity")
+        is_verified = sup.get("verification_status") == "verified"
+
+        if op_status in ("inactive", "disrupted") or (req_certs_set and not req_certs_set.issubset(sup_certs)):
+            eligibility_status = "rejected"
+        elif reserved_cap is not None and float(reserved_cap) >= float(required_qty):
+            eligibility_status = "approved"
+        elif is_verified and committed_cap is not None and avail_cap is not None:
+            eligibility_status = "capacity_confirmed"
+        elif is_verified and (spec_score is not None and spec_score >= 60.0):
+            eligibility_status = "verified"
+        elif not is_verified and prod_score >= 60.0:
+            eligibility_status = "evidence_pending"
+        elif prod_score >= 60.0 and (spec_score is None or spec_score >= 50.0):
+            eligibility_status = "technically_eligible"
+        elif prod_score >= 45.0:
+            eligibility_status = "matched"
+        else:
+            eligibility_status = "discovered"
+
         results.append({
             "supplier": sup,
             "supplier_id": sup["id"],
@@ -407,6 +441,17 @@ def find_alternative_suppliers(
             "distance_km": dist_km,
             "match_score": final_score,
             "suitability": suitability,
+            "eligibility_status": eligibility_status,
+            "constraint_failures": constraint_failures,
+            "capacity_breakdown": {
+                "declared_capacity": declared_cap,
+                "available_capacity": avail_cap,
+                "committed_capacity": committed_cap,
+                "reserved_capacity": reserved_cap,
+                "unit": sup.get("capacity_unit", "units/mo"),
+                "note": "Declared capacity is NOT confirmed reserved supply unless reserved_capacity is verified.",
+            },
+            "data_classification": sup.get("data_classification") or ("synthetic_demo" if sup.get("is_demo", True) else "user_submitted"),
             "data_completeness_pct": completeness,
             "unavailable_fields": unavailable_fields,
             "breakdown": {

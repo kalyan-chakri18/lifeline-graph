@@ -136,19 +136,87 @@ window.LG_ENTERPRISE = (function () {
       delayed_delivery: 'Extended Delivery Delay',
     };
     const latest = cache.latestSimulation;
+    const br = cache.blastRadius;
 
     return `
       <div class="stack">
         <div class="flagship-banner">
           <div>
-            <h3>Disruption Impact Simulator</h3>
-            <p>Model hypothetical outages across 6 scenario types, compare before-vs-after fulfillment under explicit assumptions, and promote reproducible cases into the Recovery Command Center.</p>
+            <h3>Supply Chain Blast-Radius &amp; Disruption Simulator</h3>
+            <p>Trace cascading multi-tier downstream propagation across single-supplier, multi-supplier, geographic, material-shortage, and lead-time shock scenarios. Every result explicitly separates Confirmed, Estimated, and Hypothetical facts.</p>
           </div>
           <span class="badge badge-amber">Hypothetical Scenario Engine</span>
         </div>
 
         <div class="card">
-          <div class="card-header"><span class="card-title">Configure Scenario</span></div>
+          <div class="card-header"><span class="card-title">${LG_ICONS('zap', 16)} Blast-Radius Cascading Engine (5 Scenario Modes)</span><span class="badge badge-blue">Propagation States: Red / Orange / Amber / Green / Grey</span></div>
+          <form class="filter-bar" onsubmit="window.LG_APP.submitBlastRadius(event)">
+            <div class="field" style="min-width:210px;">
+              <label>Blast-Radius Mode</label>
+              <select class="select" name="scenario_type">
+                <option value="single_supplier">Single-Supplier Failure</option>
+                <option value="multi_supplier">Multi-Supplier Simultaneous Failure</option>
+                <option value="geographic">Geographic / Country Outage</option>
+                <option value="material_shortage">Material / Component Shortage</option>
+                <option value="lead_time_disruption">Lead-Time Delay Disruption</option>
+              </select>
+            </div>
+            <div class="field" style="min-width:200px;flex:1;">
+              <label>Primary Supplier (Single / Multi)</label>
+              <select class="select" name="target_supplier_id">${suppliers.map((s) => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.country)})</option>`).join('')}</select>
+            </div>
+            <div class="field" style="min-width:140px;">
+              <label>Country (Geo Mode)</label>
+              <input class="input" name="geo_country" placeholder="e.g. India" />
+            </div>
+            <div class="field" style="min-width:160px;">
+              <label>Material (Shortage Mode)</label>
+              <input class="input" name="target_material" placeholder="e.g. Silicon Steel" />
+            </div>
+            <div class="field"><label>Severity (%)</label><input class="input" type="number" name="severity_pct" min="5" max="100" value="100" style="width:76px;" /></div>
+            <button class="btn btn-danger" type="submit">Run Blast-Radius</button>
+          </form>
+          ${br ? `
+            <div class="card-body stack" style="border-top:1px solid var(--border-subtle);">
+              <div class="row-between">
+                <strong>${esc(br.scenario_label)}: <span class="text-muted">${esc(br.trigger_summary)}</span></strong>
+                ${br.saved_simulation_id ? `<span class="badge badge-slate">Saved ${esc(br.saved_simulation_id)}</span>` : ''}
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;">
+                <div class="dim-card" style="border-left:4px solid #ef4444;"><span class="kpi-label">Disrupted (Red)</span><div class="dim-score" style="color:#ef4444;">${br.state_counts.disrupted}</div></div>
+                <div class="dim-card" style="border-left:4px solid #f97316;"><span class="kpi-label">Affected (Orange)</span><div class="dim-score" style="color:#f97316;">${br.state_counts.affected}</div></div>
+                <div class="dim-card" style="border-left:4px solid #f59e0b;"><span class="kpi-label">Investigate (Amber)</span><div class="dim-score" style="color:#f59e0b;">${br.state_counts.investigate}</div></div>
+                <div class="dim-card" style="border-left:4px solid #10b981;"><span class="kpi-label">Supported (Green)</span><div class="dim-score" style="color:#10b981;">${br.state_counts.supported}</div></div>
+                <div class="dim-card" style="border-left:4px solid #64748b;"><span class="kpi-label">Unknown (Grey)</span><div class="dim-score" style="color:#94a3b8;">${br.state_counts.unknown}</div></div>
+              </div>
+              <div class="grid-3">
+                <div class="alert alert-green text-xs"><div><strong>Confirmed Facts:</strong><ul style="margin:4px 0 0;padding-left:16px;">${(br.evidence_separation.confirmed || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>
+                <div class="alert alert-blue text-xs"><div><strong>Estimated Impact:</strong><ul style="margin:4px 0 0;padding-left:16px;">${(br.evidence_separation.estimated || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>
+                <div class="alert alert-amber text-xs"><div><strong>Hypothetical Assumptions:</strong><ul style="margin:4px 0 0;padding-left:16px;">${(br.evidence_separation.hypothetical || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>
+              </div>
+              ${br.affected_companies?.length ? `
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead><tr><th>Downstream Organization</th><th>State</th><th>Affected Materials</th><th>Shortfall</th><th>Residual Unmet</th><th>Explanation</th></tr></thead>
+                    <tbody>
+                      ${br.affected_companies.slice(0, 15).map((ac) => `<tr>
+                        <td><strong>${esc(ac.company_name)}</strong><div class="text-xs text-muted">${esc(ac.location)}</div></td>
+                        <td><span class="badge ${ac.color === 'orange' ? 'badge-red' : ac.color === 'amber' ? 'badge-amber' : ac.color === 'green' ? 'badge-green' : 'badge-slate'}">${esc(ac.state)}</span></td>
+                        <td class="text-xs">${esc(ac.affected_materials.join(', '))}</td>
+                        <td class="mono" style="color:var(--critical);">${ac.estimated_shortfall}</td>
+                        <td class="mono">${ac.residual_unmet_qty}</td>
+                        <td class="text-xs text-muted">${esc(ac.reason)}</td>
+                      </tr>`).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              ` : '<div class="text-xs text-muted">No downstream organizations inside the triggered blast radius.</div>'}
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="card">
+          <div class="card-header"><span class="card-title">Single-Organization Before/After Scenario Simulator</span></div>
           <form class="filter-bar" onsubmit="window.LG_APP.submitSimulation(event)">
             ${user.role === 'admin' ? `
               <div class="field"><label>Organization</label><select class="select" name="company_id">${companies.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></div>
@@ -322,9 +390,35 @@ window.LG_ENTERPRISE = (function () {
     if (!cc) return '';
     const tasks = cc.tasks || [];
     const strategies = cc.strategies || [];
+    const timeline = cc.timeline || [];
+    const pct = cc.progress_pct ?? 0;
     const done = tasks.filter((t) => t.status === 'done').length;
     return `
       <div class="stack" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border-subtle);">
+        ${timeline.length ? `
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">${LG_ICONS('shield-check', 16)} 9-Stage Operational Recovery Timeline</span>
+              <span class="badge ${pct >= 100 ? 'badge-green' : pct >= 44 ? 'badge-blue' : 'badge-amber'}">${pct}% Complete</span>
+            </div>
+            <div class="card-body">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
+                ${timeline.map((st) => `
+                  <div class="dim-card" style="border-left:4px solid ${st.status === 'completed' ? '#10b981' : st.status === 'in_progress' ? '#3b82f6' : '#334155'};padding:10px 12px;">
+                    <div class="row-between">
+                      <span class="text-xs mono" style="color:var(--text-muted);">STAGE ${st.stage}/9</span>
+                      <span class="badge ${st.status === 'completed' ? 'badge-green' : st.status === 'in_progress' ? 'badge-blue' : 'badge-slate'}" style="font-size:10px;">${esc(st.status.replace('_', ' '))}</span>
+                    </div>
+                    <div style="font-weight:700;font-size:12.5px;margin:4px 0;">${esc(st.title)}</div>
+                    <div class="text-xs text-muted">Owner: ${esc(st.owner || 'TBD')}</div>
+                    <div class="text-xs" style="margin-top:3px;">${esc(st.evidence || '')}</div>
+                    <div class="text-xs text-muted" style="margin-top:2px;"><em>Next:</em> ${esc(st.next_action || '')}</div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        ` : ''}
         <div class="grid-2">
           <div class="card">
             <div class="card-header">

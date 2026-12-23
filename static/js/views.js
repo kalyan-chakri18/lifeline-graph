@@ -819,11 +819,34 @@ window.LG_VIEWS = (function () {
   function vulnerability(data) {
     const v = data.vulnerability || {};
     const m = v.metrics || {};
+    const sv2 = v.separated_v2 || null;
     return `
       <div class="stack">
         <div class="alert alert-amber">
           <div><strong>Transparency Notice:</strong> ${esc(v.methodology_note || '')}</div>
         </div>
+        ${sv2 && sv2.dimensions ? `
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">${LG_ICONS('activity', 16)} 5-Dimension Separated Vulnerability Engine</span>
+            <span class="badge badge-slate">Confidence: ${sv2.data_confidence_pct}% · Non-Probabilistic</span>
+          </div>
+          <div class="card-body stack" style="gap:10px;">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+              ${Object.entries(sv2.dimensions).map(([k, d]) => `
+                <div class="dim-card" style="padding:12px;">
+                  <div class="row-between"><span class="kpi-label">${esc(k.replace(/_/g, ' '))}</span><span class="text-xs mono text-muted">w=${Math.round((d.weight || 0) * 100)}%</span></div>
+                  <div class="dim-score" style="color:${d.score >= 70 ? 'var(--critical)' : d.score >= 45 ? 'var(--warning)' : 'var(--success)'};">${d.score}/100</div>
+                  ${d.label ? `<div class="text-xs" style="color:var(--warning);font-weight:600;">${esc(d.label)}</div>` : ''}
+                  <div class="dim-formula">${esc(d.explanation || '')}</div>
+                  <div class="text-xs text-muted" style="margin-top:4px;"><em>Mitigation:</em> ${esc(d.mitigation || '')}</div>
+                </div>
+              `).join('')}
+            </div>
+            ${(sv2.missing_information || []).length ? `<div class="text-xs text-muted"><strong>Disclosed Data Gaps:</strong> ${esc(sv2.missing_information.join(' · '))}</div>` : ''}
+          </div>
+        </div>
+        ` : ''}
         <div class="grid-3">
           <div class="card"><div class="card-body">${LG_CHARTS.gauge(v.vulnerability_score, v.vulnerability_level, 'Structural Exposure Index')}</div></div>
           <div class="card">
@@ -880,8 +903,21 @@ window.LG_VIEWS = (function () {
   /* ---------------- 8. NETWORK GRAPH ---------------- */
   function graph(data, state) {
     const companies = data.companies || [];
+    const gs = data.graphMetrics?.summary || data.graphData?.analytics_summary || null;
+    const bridges = (data.graphMetrics?.top_bridges || []).filter((b) => b.is_critical_bridge).slice(0, 6);
     return `
-      <div class="card">
+      <div class="stack">
+        ${gs ? `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;">
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Directed Nodes</span><div class="dim-score" style="font-size:20px;">${gs.node_count}</div></div>
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Material-Flow Edges</span><div class="dim-score" style="font-size:20px;">${gs.edge_count}</div></div>
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Critical Bridges</span><div class="dim-score" style="font-size:20px;color:${gs.critical_bridge_count > 0 ? 'var(--critical)' : 'var(--success)'};">${gs.critical_bridge_count}</div></div>
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Single-Source Links</span><div class="dim-score" style="font-size:20px;color:${gs.single_source_link_count > 0 ? 'var(--warning)' : 'var(--success)'};">${gs.single_source_link_count}</div></div>
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Components</span><div class="dim-score" style="font-size:20px;">${gs.connected_components}</div></div>
+          <div class="dim-card" style="padding:10px;"><span class="kpi-label">Supplier HHI</span><div class="dim-score" style="font-size:20px;">${gs.network_supplier_hhi}</div></div>
+        </div>
+        ` : ''}
+        <div class="card">
         <div class="card-header">
           <span class="card-title">${LG_ICONS('network', 17)} Interactive Supply-Chain Dependency & Recovery Graph</span>
           <div class="row">
@@ -896,6 +932,27 @@ window.LG_VIEWS = (function () {
           </div>
         </div>
         <div id="network-graph-canvas" class="graph-container"></div>
+        ${bridges.length ? `
+        <div class="card-body" style="border-top:1px solid var(--border-subtle);">
+          <div class="text-xs" style="font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px;">Top Critical Bridge Nodes (Articulation / Sole-Supplier Conduits)</div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Node</th><th>Degree</th><th>Brandes Betweenness</th><th>Harmonic Closeness</th><th>Weighted Reach</th><th>Why Critical</th></tr></thead>
+              <tbody>
+                ${bridges.map((b) => `<tr>
+                  <td><strong>${esc(b.name)}</strong> <span class="badge badge-red" style="font-size:9px;">BRIDGE</span></td>
+                  <td class="mono">${b.total_degree} (${b.degree_centrality.toFixed(3)})</td>
+                  <td class="mono">${b.betweenness_centrality.toFixed(4)}</td>
+                  <td class="mono">${b.harmonic_closeness.toFixed(3)}</td>
+                  <td class="mono">${b.weighted_downstream_reach} (${b.reachable_company_count} co.)</td>
+                  <td class="text-xs text-muted">${esc(b.explanation)}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        ` : ''}
+      </div>
       </div>
     `;
   }
@@ -941,9 +998,35 @@ window.LG_VIEWS = (function () {
   /* ---------------- 10. REPORTS & EXPORTS ---------------- */
   function reports(data, user) {
     const logs = data.auditLogs || [];
+    const dq = data.dataQuality || null;
     const isAdmin = user && user.role === 'admin';
     return `
       <div class="stack">
+        ${dq ? `
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">${LG_ICONS('shield-check', 16)} Data Quality &amp; Provenance Governance Audit</span>
+            <span class="badge ${dq.hygiene_score >= 85 ? 'badge-green' : dq.hygiene_score >= 65 ? 'badge-amber' : 'badge-red'}">Hygiene ${dq.hygiene_score}/100 · ${dq.total_issues} issue(s)</span>
+          </div>
+          <div class="card-body stack" style="gap:12px;">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;">
+              ${Object.entries(dq.summary || {}).map(([k, v]) => `
+                <div class="dim-card" style="padding:10px;">
+                  <span class="kpi-label">${esc(k.replace(/_/g, ' '))}</span>
+                  <div class="dim-score" style="font-size:20px;color:${v > 0 ? 'var(--warning)' : 'var(--success)'};">${v}</div>
+                </div>
+              `).join('')}
+            </div>
+            <div>
+              <div class="text-xs" style="font-weight:700;margin-bottom:6px;text-transform:uppercase;color:var(--text-muted);">5-Tier Record Provenance Classification</div>
+              <div class="row" style="flex-wrap:wrap;gap:8px;">
+                ${(dq.classification_breakdown || []).map((c) => `<span class="badge ${c.key === 'independently_verified' ? 'badge-green' : c.key === 'synthetic_demo' ? 'badge-amber' : c.key === 'inferred' ? 'badge-red' : 'badge-slate'}">${esc(c.label)}: <strong>${c.count}</strong></span>`).join('')}
+              </div>
+              <p class="text-xs text-muted" style="margin:6px 0 0;">${esc(dq.methodology_note || '')}</p>
+            </div>
+          </div>
+        </div>
+        ` : ''}
         <div class="grid-3">
           <div class="card"><div class="card-body stack" style="gap:10px;">
             <div class="kpi-icon navy">${LG_ICONS('factory', 20)}</div>

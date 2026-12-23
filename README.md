@@ -1,56 +1,81 @@
-# LIFELINE GRAPH
-### AI-Powered Supply Chain Resilience & Business Continuity Network
+# LIFELINE GRAPH — Enterprise Supply Chain Resilience & Recovery Platform
 
-> **SEE THE RISK. FIND THE ALTERNATIVE. KEEP THE SUPPLY CHAIN ALIVE.**
+> **DATA → NETWORK → INTELLIGENCE → RISK → SIMULATION → ALTERNATIVE → VERIFICATION → RECOVERY.**
 
-LIFELINE GRAPH is an interactive full-stack supply-chain resilience platform connecting manufacturing companies, suppliers, and administrators to turn supplier disruptions into guided recovery workflows.
+LIFELINE GRAPH is an enterprise-grade, zero-dependency (Python 3.10+ stdlib + SQLite + vanilla JS/SVG/Leaflet) supply-chain resilience and business-continuity platform built around three role-locked portals (**Administrator**, **Company**, **Supplier**).
 
-## Quick Start (Zero External Dependencies)
+---
 
-Requires Python 3.10+ standard library only — no `npm install` or `pip install` needed.
+## Core Architecture & Modules
+
+| Module | File | Responsibility |
+|---|---|---|
+| **Directed Graph Analytics** | [`graph_analytics.py`](./graph_analytics.py) | Exact **Brandes Betweenness Centrality**, **Harmonic Closeness Centrality** (disconnected-safe), **Degree Centrality**, **Weighted Downstream Reach**, **Supplier HHI**, **Single-Source Detection**, and **Critical Bridge / Articulation Point Identification** over the directed material-flow graph (`sub_tier/route → supplier → company`). |
+| **Blast-Radius & Vulnerability v2** | [`blast_radius.py`](./blast_radius.py) | Cascading failure simulation across 5 scenario modes (`single_supplier`, `multi_supplier`, `geographic`, `material_shortage`, `lead_time_disruption`) with propagation states (**Red** disrupted, **Orange** affected, **Amber** investigate, **Green** supported, **Grey** unknown), zero double-counting of backup capacity, explicit **Confirmed / Estimated / Hypothetical** evidence separation, and a 5-dimension configurable vulnerability engine. |
+| **Matching & Criticality Engine** | [`engine.py`](./engine.py) | Haversine geo distance, 8-factor weighted supplier matching with optional mandatory constraint rejection (`enforce_constraints`), 8-stage qualification ladder (`discovered` → `approved` / `rejected`), separated capacity breakdown (`declared`, `available`, `committed`, `reserved`), criticality scoring, and duplicate detection. |
+| **Data Quality & Governance** | [`data_quality.py`](./data_quality.py) | Live hygiene audit detecting duplicate candidates, missing identifiers/coordinates, invalid/orphan relationships, inconsistent units, missing catalogs, conflicting records, and expired certifications, plus 5-tier provenance breakdown (`synthetic_demo`, `user_submitted`, `imported_external`, `independently_verified`, `inferred`). |
+| **Additive DB Migrations** | [`migrations.py`](./migrations.py) | Idempotent schema evolution preserving existing production rows while adding `supplier_evidence`, `recovery_passports`, `simulations`, `recovery_tasks` (9-stage linked), `recovery_strategies`, `capacity_offers`, `sub_tier_links`, `password_reset_tokens`, provenance columns, and relational indexes. |
+| **Grounded AI Analyst & Assistant** | [`ai_analyst.py`](./ai_analyst.py) | Deterministic, RBAC-scoped analytical insights and interactive assistant grounded strictly in authorized database records (zero fabricated stats or LLM hallucination). |
+| **HTTP Server & REST API** | [`server.py`](./server.py) | ThreadingHTTPServer, PBKDF2-SHA256 auth (`100,000` rounds), server-side sessions, rate limiting, forgot/reset password flow, audit logs, CSV/JSON exports, and SPA static delivery. |
+
+---
+
+## Navigation Structure (5 Consolidated Enterprise Sections)
+
+1. **Executive Overview** — Role-scoped KPIs, alerts, pending verifications, and network health summary.
+2. **Network Intelligence** — Interactive Directed Graph Explorer (centrality metrics & bridge nodes), Dependency Explorer (5 separated dimensions), and Geographical Map (OpenStreetMap default + layer switcher + geodesic arcs).
+3. **Risk & Simulation** — Supply Chain Blast-Radius Simulator (5 cascading modes), 5-Dimension Vulnerability Engine, Criticality Analysis, and Grounded AI Analyst.
+4. **Supplier Recovery** — 9-Stage Recovery Command Center, Find Alternatives (strict constraint rejection + eligibility ladder), 10-Gate Lifeline Recovery Passports, Capacity Exchange, Suppliers Directory, and Organizations.
+5. **Reports & Governance** — Data Quality & Provenance Audit, CSV/JSON/Print-PDF exports, Audit Trail (Admin), and Governance/User/Access Settings.
+
+---
+
+## Methodological Honesty & Limitations
+
+- **Demo Records**: Seeded organizations, suppliers, certifications, and evidence are explicitly labeled `is_demo=true` / `data_classification='synthetic_demo'`. They are **not** verified external entities.
+- **Disruption Likelihood**: Because no multi-year historical supplier failure dataset is connected, statistical failure probability is **NOT** computed (`statistical_probability: null`). A deterministic heuristic proxy is clearly labeled as non-probabilistic.
+- **Financial Risk / Loss**: Revenue/financial loss figures are **not** fabricated because unit order pricing is not stored in this registry.
+- **Capacity Claims**: Declared/stated supplier capacity is explicitly separated from `committed_capacity` and `reserved_capacity`, and is never treated as guaranteed supply until confirmed in the Lifeline Recovery Passport.
+
+---
+
+## Security Controls
+
+- PBKDF2-SHA256 password hashing with unique per-user random salt and constant-time `hmac.compare_digest` verification.
+- Server-side session tokens stored in SQLite; role and organization isolation enforced on every API route (not frontend hiding).
+- Login lockout (`5` failures → `60s` cooldown) and password-reset rate limiting (`3` requests / `10 min`).
+- SMTP-ready one-time hashed password reset tokens (`password_reset_tokens`).
+- Production defaults in `render.yaml` and `Dockerfile`: `ALLOW_DEMO_LOGIN=false`, `ALLOW_DEV_RESET_PREVIEW=false`.
+- Non-root Docker container user (`appuser`).
+
+---
+
+## Local Run & Testing
 
 ```bash
-cd C:\Users\chakr\.gemini\antigravity\scratch\lifeline-graph
+# Start server (zero external dependencies)
 python server.py
+# Open http://localhost:8080
+
+# Run controlled mathematical algorithm tests
+python tests/test_algorithms.py
 ```
 
-Open **http://localhost:8080** in your browser.
+---
 
-*(On Windows systems where `python` is not on PATH, run `C:\Users\chakr\AppData\Local\Python\bin\python.exe server.py`.)*
+## Deployment (Render / Docker)
 
-## Sample Demonstration Accounts
+- **Render Blueprint**: Connect the GitHub repository (`main` branch). `render.yaml` configures health check `/api/health`, `ALLOW_DEMO_LOGIN=false`, and `ALLOW_DEV_RESET_PREVIEW=false` for free-tier safe deploys. After pushing updates, click **Manual Deploy → Deploy latest commit** in the Render Dashboard.
+- **PostgreSQL / PostGIS**: Reference production schema is included in [`schema_postgres_postgis.sql`](./schema_postgres_postgis.sql).
 
-All pre-seeded records are clearly identified as **sample demonstration data** (`is_demo = true`).
+---
 
-| Portal Role | Email | Password | Entity |
-|---|---|---|---|
-| **Administrator** | `admin@lifelinegraph.demo` | `admin123` | Network Data Manager |
-| **Company** | `apex@lifelinegraph.demo` | `company123` | Apex Precision Motors (`COMP-001`) |
-| **Supplier** | `bharat@lifelinegraph.demo` | `supplier123` | Bharat ElectroSteel Works (`SUP-006`) |
+## Judge Demonstration Workflow (End-to-End)
 
-You can also register a brand-new Company or Supplier account directly from the landing page (**Register Your Company**) — new organizations start as `pending` verification for Admin approval, and missing data fields explicitly display as `Unavailable`.
-
-## Signature Demo: 11-Step Supplier Failure → Recovery Workflow
-
-1. Enter **Company Portal (Apex Precision Motors)**.
-2. Click **Simulate Helios Failure** to report an outage at **Helios Alloy Forgings** (`SUP-001`, 100% single-source supplier of EV-Grade Silicon Electrical Steel).
-3. Inspect the live **Disruption Recovery Report** (affected material, blast radius across Meridian Aerospace & Helios Grid Energy, supplier criticality score, and network vulnerability index).
-4. Explore recommended alternatives on the **Interactive Geographical Map** (Leaflet + OpenStreetMap with automatic offline SVG projection fallback).
-5. Compare top candidates side by side (specs, capacity, inventory, Haversine distance, lead time, certifications, data completeness).
-6. Click **Request Supply** on **Bharat ElectroSteel Works** (`SUP-006`, #1 ranked regional match).
-7. Use the **Demo Role Switcher** in the sidebar to jump to **Supplier Portal**.
-8. Open the incoming urgent enquiry and click **Respond → Accept & Reserve Capacity** (or **Confirm Active Supply**).
-9. Switch back to **Company Portal → Disruptions** to track live recovery progress and mark supply restored.
-10. Open **Network Graph** to visualize the disrupted link alongside green recovery pathways.
-11. Click **Reset Demo** at any time to restore the healthy baseline for the next presentation.
-
-## Key Capabilities & Architecture
-
-- **Backend (`server.py`, `database.py`, `engine.py`)**: ThreadingHTTPServer REST API + SQLite3 persistent store + PBKDF2-HMAC-SHA256 role-based authentication + Haversine geo-engine + weighted 8-factor matching engine + criticality engine + structural vulnerability index + duplicate detection + audit logs + CSV/JSON exports.
-- **Production Database Schema (`schema_postgres_postgis.sql`)**: Ready-to-deploy PostgreSQL 15+ / PostGIS 3.3+ equivalent schema with `GEOGRAPHY(POINT, 4326)` GiST spatial indexes.
-- **Frontend (`static/`)**: Enterprise dark-navy & crisp-white SPA with responsive sidebar (11 role-scoped views), Leaflet + OpenStreetMap interactive map (with built-in offline coordinate projection fallback), interactive drag/zoom/pan SVG Supply-Chain Network Graph, and zero-dependency SVG analytics charts.
-
-## Scoring Transparency Notice
-
-- **Alternative Supplier Match Score (0–100)**: Product compatibility (25%), technical specifications (20%), spare production capacity (15%), available inventory (10%), Haversine geographical proximity (12%), delivery lead time (8%), certifications (5%), operational status & reliability (5%). Missing attributes are excluded from the denominator and flagged as *Unavailable* rather than fabricated.
-- **Network Vulnerability Score (0–100)**: Rule-based structural exposure index — **not** a scientifically validated failure-probability forecast.
+1. Sign in as **Company** (`apex@lifelinegraph.demo`) or **Admin** (`admin@lifelinegraph.demo`).
+2. Open **2. Network Intelligence → Network Explorer** to inspect directed material-flow edges, **Brandes Betweenness**, **Harmonic Closeness**, and **Critical Bridge** nodes.
+3. Open **3. Risk & Simulation → Vulnerability Engine** to review the 5 separated dimensions, weights, and disclosed data gaps.
+4. Open **3. Risk & Simulation → Blast-Radius Simulator** and run a **Single-Supplier** or **Geographic** outage — observe **Red / Orange / Amber / Green / Grey** propagation states and **Confirmed / Estimated / Hypothetical** evidence separation.
+5. Open **4. Supplier Recovery → Find Alternatives**, enable mandatory constraint checks, compare qualified alternatives with separated capacity breakdowns.
+6. Open a **10-Gate Lifeline Recovery Passport** and trace the **9-Stage Operational Recovery Timeline** inside **Recovery Command Center**.
+7. Open **5. Reports & Governance → Reports & Data Quality** to inspect the live hygiene score, 5-tier provenance classification, and download CSV/JSON reports.

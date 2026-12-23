@@ -185,9 +185,51 @@ def run_migrations(conn: sqlite3.Connection) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_reset_user ON password_reset_tokens(user_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_reset_hash ON password_reset_tokens(token_hash)")
 
+    # Additive v4 enterprise governance, capacity separation & 9-stage recovery columns
+    _add_column_if_missing(cur, "suppliers", "committed_capacity", "REAL")
+    _add_column_if_missing(cur, "suppliers", "reserved_capacity", "REAL")
+    _add_column_if_missing(cur, "suppliers", "data_classification", "TEXT NOT NULL DEFAULT 'synthetic_demo'")
+    _add_column_if_missing(cur, "suppliers", "data_source", "TEXT DEFAULT 'LIFELINE GRAPH Demo Seed'")
+
+    _add_column_if_missing(cur, "companies", "data_classification", "TEXT NOT NULL DEFAULT 'synthetic_demo'")
+    _add_column_if_missing(cur, "companies", "data_source", "TEXT DEFAULT 'LIFELINE GRAPH Demo Seed'")
+
+    _add_column_if_missing(cur, "relationships", "lead_time_days", "INTEGER")
+    _add_column_if_missing(cur, "relationships", "data_source", "TEXT DEFAULT 'LIFELINE GRAPH Demo Seed'")
+    _add_column_if_missing(cur, "relationships", "verification_status", "TEXT NOT NULL DEFAULT 'pending'")
+    _add_column_if_missing(cur, "relationships", "evidence_ref", "TEXT")
+    _add_column_if_missing(cur, "relationships", "last_updated", "TEXT")
+    _add_column_if_missing(cur, "relationships", "data_classification", "TEXT NOT NULL DEFAULT 'synthetic_demo'")
+
+    _add_column_if_missing(cur, "recovery_tasks", "stage_number", "INTEGER DEFAULT 1")
+    _add_column_if_missing(cur, "recovery_tasks", "evidence_ref", "TEXT DEFAULT ''")
+    _add_column_if_missing(cur, "recovery_tasks", "comments_json", "TEXT DEFAULT '[]'")
+
+    _add_column_if_missing(cur, "capacity_offers", "committed_capacity", "REAL")
+    _add_column_if_missing(cur, "capacity_offers", "reserved_capacity", "REAL")
+
+    # Performance indexes on core relational lookups
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rel_company ON relationships(company_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rel_supplier ON relationships(supplier_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_dis_company ON disruptions(company_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_dis_supplier ON disruptions(supplier_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_enq_supplier ON enquiries(supplier_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_enq_company ON enquiries(company_id)")
+
+    # Backfill honest provenance classification for non-demo user-submitted records
+    cur.execute("UPDATE companies SET data_classification='user_submitted', data_source='User Registration' WHERE is_demo=0 AND data_classification='synthetic_demo'")
+    cur.execute("UPDATE suppliers SET data_classification='user_submitted', data_source='User Registration' WHERE is_demo=0 AND data_classification='synthetic_demo'")
+    cur.execute("UPDATE relationships SET last_updated=created_at WHERE last_updated IS NULL")
+
     # Seed realistic initial evidence, capacity offers, and sub-tier provenance links ONLY when empty
     _seed_initial_enterprise_records(cur)
     conn.commit()
+
+
+def _add_column_if_missing(cur: sqlite3.Cursor, table: str, column: str, col_def: str) -> None:
+    existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
 def _seed_initial_enterprise_records(cur: sqlite3.Connection) -> None:

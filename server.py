@@ -34,6 +34,9 @@ from database import (
     verify_password,
 )
 from enterprise import SCENARIO_TYPES, compute_dependency_intelligence, run_disruption_simulation
+from blast_radius import BLAST_SCENARIOS, DEFAULT_VULN_WEIGHTS, compute_separated_vulnerability, run_blast_radius_simulation
+from data_quality import compute_data_quality_report
+from graph_analytics import compute_graph_analytics
 from migrations import run_migrations
 from seed_expansion import seed_expansion
 from engine import (
@@ -1476,6 +1479,7 @@ class LifelineHandler(BaseHTTPRequestHandler):
             max_dist = float(body["max_distance_km"]) if body.get("max_distance_km") not in (None, "") else None
             certs = body.get("required_certs")
             only_verified = bool(body.get("only_verified", False))
+            enforce_constraints = bool(body.get("enforce_constraints", False))
             target_spec = body.get("target_spec")
 
             matches = find_alternative_suppliers(
@@ -1488,12 +1492,14 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 required_certs=certs,
                 target_spec=target_spec,
                 only_verified=only_verified,
+                enforce_constraints=enforce_constraints,
             )
             self._send_json({
                 "company": {"id": company["id"], "name": company["name"], "location": company["location"], "latitude": company["latitude"], "longitude": company["longitude"]},
                 "material_name": material,
                 "required_qty": qty or (company["monthly_requirements"].get(material, {}).get("qty") or 50),
                 "weights": MATCH_WEIGHTS,
+                "enforce_constraints": enforce_constraints,
                 "matches": matches,
                 "excluded_supplier_ids": sorted(list(exclude)),
             })
@@ -2270,7 +2276,53 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 conn.commit()
                 strategies = [dict(r) for r in conn.execute("SELECT * FROM recovery_strategies WHERE disruption_id = ? ORDER BY created_at ASC", (did,)).fetchall()]
             passports = [dict(r) for r in conn.execute("SELECT * FROM recovery_passports WHERE disruption_id = ? OR (company_id = ? AND failed_supplier_id = ?)", (did, dis["company_id"], dis["supplier_id"])).fetchall()]
-            self._send_json({"disruption_id": did, "tasks": tasks, "strategies": strategies, "passports": passports})
+            enqs = [dict(r) for r in conn.execute("SELECT * FROM enquiries WHERE disruption_id = ? ORDER BY created_at DESC", (did,)).fetchall()]
+            sup_row = conn.execute("SELECT name FROM suppliers WHERE id = ?", (dis["supplier_id"],)).fetchone()
+            failed_sup_name = sup_row["name"] if sup_row else dis["supplier_id"]
+
+            # Structured 9-stage operational recovery timeline derived strictly from database state
+            has_pass = len(passports) > 0
+            any_tech_ok = any(p.get("tech_spec_status") == "technical_fit_confirmed" for p in passports)
+            any_cap_ok = any(p.get("available_capacity_status") == "capacity_confirmed" for p in passports)
+            any_approved = any(p.get("buyer_approval_status") == "buyer_approved" for p in passports)
+            any_enq = len(enqs) > 0
+            any_accepted = any(e.get("status") in ("accepted", "quoted", "confirmed") for e in enqs)
+            is_resolved = dis["status"] == "resolved"
+            has_alt = bool(dis["selected_alternative_id"]) or any_approved
+
+            def _stage(num, title, done, active, owner, ts, evidence, next_action):
+                return {
+                    "stage": num,
+                    "title": title,
+                    "status": "completed" if done else ("in_progress" if active else "pending"),
+                    "owner": owner,
+                    "timestamp": ts,
+                    "evidence": evidence,
+                    "next_action": next_action,
+                    "comments": [t.get("notes") for t in tasks if int(t.get("stage_number") or 1) == num and t.get("notes")],
+                }
+
+            timeline = [
+                _stage(1, "Disruption Detected", True, False, dis["reported_by"] or "System", dis["created_at"], f"Case {did} ({dis['severity'].upper()}) — {failed_sup_name}", "Review impact report"),
+                _stage(2, "Affected Companies Identified", True, False, "Graph Engine", dis["updated_at"], f"Materials: {dis['affected_materials']}", "Run Blast-Radius check for downstream exposure"),
+                _stage(3, "Alternative Suppliers Discovered", has_pass or any_enq or has_alt, not (has_pass or any_enq), "Matching Engine", passports[0]["created_at"] if has_pass else None, f"{len(passports)} Recovery Passport(s) opened" if has_pass else "Use Find Alternatives", "Open Recovery Passport for top candidate"),
+                _stage(4, "Technical Qualification", any_tech_ok, has_pass and not any_tech_ok, "Engineering / Quality", passports[0]["updated_at"] if any_tech_ok else None, "tech_spec_status confirmed" if any_tech_ok else "Pending spec & cert review", "Confirm technical fit in Recovery Passport"),
+                _stage(5, "Capacity Verification", any_cap_ok, any_tech_ok and not any_cap_ok, "Procurement", passports[0]["updated_at"] if any_cap_ok else None, "Confirmed available capacity recorded" if any_cap_ok else "Stated capacity unverified", "Verify committed vs. available capacity"),
+                _stage(6, "Supplier Enquiry", any_enq, (any_cap_ok or has_pass) and not any_enq, "Procurement", enqs[0]["created_at"] if any_enq else None, f"{len(enqs)} enquiry(ies) sent" if any_enq else "No enquiry sent yet", "Send RFQ / supply enquiry to candidate"),
+                _stage(7, "Supplier Acceptance", any_accepted, any_enq and not any_accepted, "Candidate Supplier", enqs[0]["updated_at"] if any_accepted else None, "Supplier responded / accepted" if any_accepted else "Awaiting supplier confirmation", "Track supplier quote & lead time"),
+                _stage(8, "Recovery Allocation", has_alt, any_accepted and not has_alt, "Buyer Approver", dis["updated_at"] if has_alt else None, f"Allocated to {dis['selected_alternative_id']}" if dis["selected_alternative_id"] else ("Approved in Passport" if any_approved else "Pending buyer sign-off"), "Select backup supplier & finalize PO"),
+                _stage(9, "Recovery Completion", is_resolved, has_alt and not is_resolved, "Recovery Owner", dis["updated_at"] if is_resolved else None, "Case marked RESOLVED" if is_resolved else "Monitoring ramp-up delivery", "Confirm delivery & close disruption case"),
+            ]
+            completed_stages = sum(1 for st in timeline if st["status"] == "completed")
+            self._send_json({
+                "disruption_id": did,
+                "tasks": tasks,
+                "strategies": strategies,
+                "passports": passports,
+                "enquiries": enqs,
+                "timeline": timeline,
+                "progress_pct": round(completed_stages / 9.0 * 100),
+            })
             return
 
         m = re.match(r"^/api/disruptions/([^/]+)/tasks$", path)
@@ -2400,7 +2452,115 @@ class LifelineHandler(BaseHTTPRequestHandler):
                 return
             cid = user["entity_id"] if user["role"] == "company" else self._q(qs, "company_id")
             companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
-            self._send_json(compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid))
+            rep = compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=cid)
+            rep["separated_v2"] = compute_separated_vulnerability(companies, suppliers, relationships, disruptions, company_id=cid)
+            self._send_json(rep)
+            return
+
+        if path == "/api/analytics/vulnerability-v2" and method in ("GET", "POST"):
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json() if method == "POST" else {}
+            cid = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or self._q(qs, "company_id"))
+            custom_weights = body.get("weights") if isinstance(body.get("weights"), dict) else None
+            companies, suppliers, relationships, disruptions, _ = self._load_all(conn)
+            self._send_json(compute_separated_vulnerability(companies, suppliers, relationships, disruptions, custom_weights=custom_weights, company_id=cid))
+            return
+
+        # ---------------- GRAPH ANALYTICS (EXACT BRANDES, HARMONIC, BRIDGE) ----------------
+        if path == "/api/analytics/graph-metrics" and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            sub_tier_links = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            if user["role"] == "company" and user.get("entity_id"):
+                cid = user["entity_id"]
+                relationships = [r for r in relationships if r["company_id"] == cid]
+                linked_sups = {r["supplier_id"] for r in relationships}
+                companies = [c for c in companies if c["id"] == cid]
+                suppliers = [s for s in suppliers if s["id"] in linked_sups]
+            elif user["role"] == "supplier" and user.get("entity_id"):
+                sid = user["entity_id"]
+                relationships = [r for r in relationships if r["supplier_id"] == sid]
+                linked_comps = {r["company_id"] for r in relationships}
+                suppliers = [s for s in suppliers if s["id"] == sid]
+                companies = [c for c in companies if c["id"] in linked_comps]
+            self._send_json(compute_graph_analytics(companies, suppliers, relationships, sub_tier_links))
+            return
+
+        # ---------------- BLAST-RADIUS CASCADING SIMULATOR ----------------
+        if path == "/api/blast-radius/simulate" and method == "POST":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            body = self._read_json()
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            sub_tier_links = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            result = run_blast_radius_simulation(
+                scenario_type=body.get("scenario_type") or "single_supplier",
+                companies=companies,
+                suppliers=suppliers,
+                relationships=relationships,
+                sub_tier_links=sub_tier_links,
+                target_supplier_ids=body.get("target_supplier_ids") or ([body["target_supplier_id"]] if body.get("target_supplier_id") else []),
+                geo_country=body.get("geo_country"),
+                geo_lat=body.get("geo_lat"),
+                geo_lon=body.get("geo_lon"),
+                geo_radius_km=float(body.get("geo_radius_km") or 350.0),
+                target_material=body.get("target_material"),
+                lead_time_threshold_days=int(body.get("lead_time_threshold_days") or 18),
+                severity_pct=float(body.get("severity_pct") or 100.0),
+                delay_days=int(body.get("delay_days") or 21),
+            )
+            # RBAC: company users see only their own company inside affected_companies detail
+            if user["role"] == "company" and user.get("entity_id"):
+                result["affected_companies"] = [ac for ac in result["affected_companies"] if ac["company_id"] == user["entity_id"]]
+                result["scoped_to_company_id"] = user["entity_id"]
+            if body.get("save_run"):
+                sim_id = gen_id("BLAST")
+                now = utc_now()
+                cid_store = user["entity_id"] if user["role"] == "company" else (body.get("company_id") or (companies[0]["id"] if companies else "COMP-001"))
+                conn.execute(
+                    """INSERT INTO simulations (id, company_id, title, scenario_type, target_entity_type, target_entity_id, affected_material, parameters_json, impact_json, assumptions_json, is_synthetic, created_by, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        sim_id, cid_store, f"Blast-Radius: {result['scenario_label']}",
+                        result["scenario_type"], "blast_radius",
+                        ",".join(result["parameters"]["target_supplier_ids"][:3]) or "network",
+                        result["parameters"].get("target_material") or "",
+                        json.dumps(result["parameters"]), json.dumps({"before_after": {
+                            "disrupted_supply_fulfillment_pct": result["before_after"]["disrupted_fulfillment_pct"],
+                            "potential_post_backup_fulfillment_pct": result["before_after"]["post_backup_fulfillment_pct"],
+                        }, "state_counts": result["state_counts"]}),
+                        json.dumps(result["evidence_separation"]["hypothetical"]),
+                        1, user["full_name"], now,
+                    ),
+                )
+                log_audit(conn, user, "BLAST_RADIUS_SIM", "simulation", sim_id, result["trigger_summary"])
+                conn.commit()
+                result["saved_simulation_id"] = sim_id
+            result["available_scenarios"] = BLAST_SCENARIOS
+            self._send_json(result)
+            return
+
+        # ---------------- DATA QUALITY & GOVERNANCE REPORT ----------------
+        if path == "/api/governance/data-quality" and method == "GET":
+            user = self._require_auth(conn, ["admin", "company"])
+            if not user:
+                return
+            companies, suppliers, relationships, _, _ = self._load_all(conn)
+            ev_rows = [dict(r) for r in conn.execute("SELECT * FROM supplier_evidence").fetchall()]
+            sub_tier_links = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            if user["role"] == "company" and user.get("entity_id"):
+                cid = user["entity_id"]
+                companies = [c for c in companies if c["id"] == cid]
+                relationships = [r for r in relationships if r["company_id"] == cid]
+                sids = {r["supplier_id"] for r in relationships}
+                suppliers = [s for s in suppliers if s["id"] in sids]
+                ev_rows = [e for e in ev_rows if e["supplier_id"] in sids]
+            self._send_json(compute_data_quality_report(companies, suppliers, relationships, ev_rows, sub_tier_links))
             return
 
         # ---------------- NETWORK GRAPH ----------------
@@ -2498,7 +2658,48 @@ class LifelineHandler(BaseHTTPRequestHandler):
                             "kind": "alternative", "match_score": alt["match_score"],
                         })
 
-            self._send_json({"nodes": nodes, "edges": edges, "active_disruptions": active_dis})
+            sub_tier_links_all = [dict(tl) for tl in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
+            ga = compute_graph_analytics(
+                scoped_companies,
+                suppliers,
+                scoped_rels,
+                sub_tier_links_all,
+            )
+            nm_map = ga["node_metrics"]
+            for nd in nodes:
+                m_info = nm_map.get(nd["id"])
+                if m_info:
+                    nd["degree_centrality"] = m_info["degree_centrality"]
+                    nd["betweenness_centrality"] = m_info["betweenness_centrality"]
+                    nd["harmonic_closeness"] = m_info["harmonic_closeness"]
+                    nd["weighted_downstream_reach"] = m_info["weighted_downstream_reach"]
+                    nd["is_critical_bridge"] = m_info["is_critical_bridge"]
+                    nd["centrality_explanation"] = m_info["explanation"]
+
+            # Optional filters (material, country/geo, criticality risk tier)
+            q_mat = (self._q(qs, "material") or "").strip().lower()
+            q_geo = (self._q(qs, "geo") or "").strip().lower()
+            q_risk = (self._q(qs, "risk") or "").strip().lower()
+            if q_mat:
+                edges = [e for e in edges if q_mat in (e.get("label", "").lower())]
+                keep = {e["source"] for e in edges} | {e["target"] for e in edges}
+                nodes = [n for n in nodes if n["id"] in keep]
+            if q_geo:
+                nodes = [n for n in nodes if q_geo in (n.get("location", "").lower())]
+                keep = {n["id"] for n in nodes}
+                edges = [e for e in edges if e["source"] in keep and e["target"] in keep]
+            if q_risk in ("very_high", "high", "medium", "low"):
+                keep_sup = {n["id"] for n in nodes if n["type"] != "supplier" or n.get("criticality_tier") == q_risk or n.get("is_recovery_candidate")}
+                nodes = [n for n in nodes if n["id"] in keep_sup]
+                edges = [e for e in edges if e["source"] in keep_sup and e["target"] in keep_sup]
+
+            self._send_json({
+                "nodes": nodes,
+                "edges": edges,
+                "active_disruptions": active_dis,
+                "analytics_summary": ga["summary"],
+                "methodology": ga["methodology"],
+            })
             return
 
         # ---------------- MAP DATA ----------------
@@ -2580,11 +2781,16 @@ class LifelineHandler(BaseHTTPRequestHandler):
             companies, suppliers, relationships, disruptions, enquiries = self._load_all(conn)
             scoped_cid = user["entity_id"] if user["role"] == "company" else None
             comp_map = {c["id"]: c for c in companies}
+            ev_rows = [dict(r) for r in conn.execute("SELECT * FROM supplier_evidence").fetchall()]
+            sub_tier_rows = [dict(r) for r in conn.execute("SELECT * FROM sub_tier_links").fetchall()]
             report = {
                 "generated_at": utc_now(),
-                "platform": "LIFELINE GRAPH",
-                "disclaimer": "Contains sample demonstration records clearly flagged with is_demo=true.",
+                "platform": "LIFELINE GRAPH — Enterprise Supply Chain Resilience & Recovery Platform",
+                "disclaimer": "Contains sample demonstration records clearly flagged with is_demo=true / data_classification='synthetic_demo'.",
                 "vulnerability": compute_vulnerability_report(companies, suppliers, relationships, disruptions, company_id=scoped_cid),
+                "separated_vulnerability_v2": compute_separated_vulnerability(companies, suppliers, relationships, disruptions, company_id=scoped_cid),
+                "graph_analytics": compute_graph_analytics(companies, suppliers, relationships, sub_tier_rows)["summary"],
+                "data_quality": compute_data_quality_report(companies, suppliers, relationships, ev_rows, sub_tier_rows),
                 "supplier_criticality": sorted(
                     [compute_supplier_criticality(s, relationships, suppliers, comp_map) for s in suppliers],
                     key=lambda x: -x["criticality_score"],

@@ -1,22 +1,23 @@
 /* Main Application Controller, Router, Modals & RBAC for LIFELINE GRAPH */
 window.LG_APP = (function () {
+  // Consolidated 5-section enterprise navigation preserving all contextual views
   const NAV_ITEMS = [
-    { id: 'overview', label: 'Executive Overview', icon: 'layout', roles: ['admin', 'company', 'supplier'], section: 'Command' },
-    { id: 'graph', label: 'Network Intelligence', icon: 'network', roles: ['admin', 'company', 'supplier'], section: 'Intelligence' },
-    { id: 'dependency_explorer', label: 'Dependency Explorer', icon: 'layers', roles: ['admin', 'company', 'supplier'], section: 'Intelligence' },
-    { id: 'simulator', label: 'Disruption Simulator', icon: 'zap', roles: ['admin', 'company'], section: 'Intelligence' },
-    { id: 'suppliers', label: 'Supplier Intelligence', icon: 'factory', roles: ['admin', 'company', 'supplier'], section: 'Sourcing' },
-    { id: 'companies', label: 'Organizations', icon: 'building', roles: ['admin', 'company', 'supplier'], section: 'Sourcing' },
-    { id: 'alternatives', label: 'Find Alternative Suppliers', icon: 'sparkles', roles: ['admin', 'company'], section: 'Sourcing' },
-    { id: 'recovery_passports', label: 'Recovery Passports', icon: 'shield-check', roles: ['admin', 'company', 'supplier'], section: 'Recovery' },
-    { id: 'disruptions', label: 'Recovery Command Center', icon: 'alert-triangle', roles: ['admin', 'company', 'supplier'], section: 'Recovery', badgeKey: 'disruptions' },
-    { id: 'capacity_exchange', label: 'Capacity Exchange', icon: 'inbox', roles: ['admin', 'company', 'supplier'], section: 'Recovery' },
-    { id: 'ai_analyst', label: 'AI Analyst', icon: 'shield-alert', roles: ['admin', 'company'], section: 'Analytics' },
-    { id: 'criticality', label: 'Criticality Analysis', icon: 'bar-chart', roles: ['admin', 'company'], section: 'Analytics' },
-    { id: 'vulnerability', label: 'Vulnerability Analysis', icon: 'activity', roles: ['admin', 'company'], section: 'Analytics' },
-    { id: 'map', label: 'Geographical Map', icon: 'map', roles: ['admin', 'company', 'supplier'], section: 'Analytics' },
-    { id: 'reports', label: 'Reports & Audit', icon: 'file-text', roles: ['admin', 'company'], section: 'Governance' },
-    { id: 'settings', label: 'Settings', icon: 'settings', roles: ['admin', 'company', 'supplier'], section: 'Governance' },
+    { id: 'overview', label: 'Executive Overview', icon: 'layout', roles: ['admin', 'company', 'supplier'], section: '1. Executive Overview' },
+    { id: 'graph', label: 'Network Explorer', icon: 'network', roles: ['admin', 'company', 'supplier'], section: '2. Network Intelligence' },
+    { id: 'dependency_explorer', label: 'Dependency Explorer', icon: 'layers', roles: ['admin', 'company', 'supplier'], section: '2. Network Intelligence' },
+    { id: 'map', label: 'Geographical Map', icon: 'map', roles: ['admin', 'company', 'supplier'], section: '2. Network Intelligence' },
+    { id: 'simulator', label: 'Blast-Radius Simulator', icon: 'zap', roles: ['admin', 'company'], section: '3. Risk & Simulation' },
+    { id: 'vulnerability', label: 'Vulnerability Engine', icon: 'activity', roles: ['admin', 'company'], section: '3. Risk & Simulation' },
+    { id: 'criticality', label: 'Criticality Analysis', icon: 'bar-chart', roles: ['admin', 'company'], section: '3. Risk & Simulation' },
+    { id: 'ai_analyst', label: 'AI Analyst', icon: 'shield-alert', roles: ['admin', 'company'], section: '3. Risk & Simulation' },
+    { id: 'disruptions', label: 'Recovery Command Center', icon: 'alert-triangle', roles: ['admin', 'company', 'supplier'], section: '4. Supplier Recovery', badgeKey: 'disruptions' },
+    { id: 'alternatives', label: 'Find Alternatives', icon: 'sparkles', roles: ['admin', 'company'], section: '4. Supplier Recovery' },
+    { id: 'recovery_passports', label: 'Recovery Passports', icon: 'shield-check', roles: ['admin', 'company', 'supplier'], section: '4. Supplier Recovery' },
+    { id: 'capacity_exchange', label: 'Capacity Exchange', icon: 'inbox', roles: ['admin', 'company', 'supplier'], section: '4. Supplier Recovery' },
+    { id: 'suppliers', label: 'Suppliers Directory', icon: 'factory', roles: ['admin', 'company', 'supplier'], section: '4. Supplier Recovery' },
+    { id: 'companies', label: 'Organizations', icon: 'building', roles: ['admin', 'company', 'supplier'], section: '4. Supplier Recovery' },
+    { id: 'reports', label: 'Reports & Data Quality', icon: 'file-text', roles: ['admin', 'company'], section: '5. Reports & Governance' },
+    { id: 'settings', label: 'Governance & Settings', icon: 'settings', roles: ['admin', 'company', 'supplier'], section: '5. Reports & Governance' },
   ];
 
   const state = {
@@ -50,6 +51,9 @@ window.LG_APP = (function () {
       capacityOffers: [],
       commandCenter: null,
       adminUsers: [],
+      blastRadius: null,
+      dataQuality: null,
+      graphMetrics: null,
     },
     depType: 'supplier',
     depId: '',
@@ -231,6 +235,7 @@ window.LG_APP = (function () {
       state.cache.companies = (await LG_API.get('/api/companies')).companies;
       const q = `show_alternatives=${state.graphShowAlts}${state.graphCompanyId ? `&company_id=${state.graphCompanyId}` : ''}`;
       state.cache.graphData = await LG_API.get(`/api/graph?${q}`);
+      try { state.cache.graphMetrics = await LG_API.get('/api/analytics/graph-metrics'); } catch { state.cache.graphMetrics = null; }
     } else if (viewId === 'map') {
       state.cache.companies = (await LG_API.get('/api/companies')).companies;
       state.cache.mapData = await LG_API.get('/api/map-data');
@@ -239,6 +244,9 @@ window.LG_APP = (function () {
         state.cache.auditLogs = (await LG_API.get('/api/audit-logs?limit=60')).logs;
       } else {
         state.cache.auditLogs = [];
+      }
+      if (state.user.role !== 'supplier') {
+        try { state.cache.dataQuality = await LG_API.get('/api/governance/data-quality'); } catch { state.cache.dataQuality = null; }
       }
     } else if (viewId === 'settings') {
       if (state.user.role === 'admin') {
@@ -286,8 +294,11 @@ window.LG_APP = (function () {
               <div class="text-xs text-muted">${esc(d.supplier.location)} · ${LG_VIEWS.statusBadge(d.supplier.operational_status)}</div>
               <div style="margin:10px 0;padding:8px;background:#f8fafc;border-radius:8px;font-size:12px;">
                 <div><strong>Criticality:</strong> ${d.criticality.criticality_score}/100 (${esc(d.criticality.level)})</div>
+                <div><strong>Degree / Betweenness:</strong> ${node.degree_centrality != null ? node.degree_centrality.toFixed(3) : '—'} / ${node.betweenness_centrality != null ? node.betweenness_centrality.toFixed(3) : '—'}</div>
+                <div><strong>Harmonic Closeness:</strong> ${node.harmonic_closeness != null ? node.harmonic_closeness.toFixed(3) : '—'} ${node.is_critical_bridge ? '<span class="badge badge-red" style="margin-left:4px;">BRIDGE</span>' : ''}</div>
                 <div><strong>Capacity:</strong> ${d.supplier.monthly_supply_capacity ?? 'Unavailable'} ${esc(d.supplier.capacity_unit)}</div>
                 <div><strong>Lead Time:</strong> ${d.supplier.lead_time_days ?? 'Unavailable'} days</div>
+                ${node.centrality_explanation ? `<div class="text-xs text-muted" style="margin-top:4px;">${esc(node.centrality_explanation)}</div>` : ''}
               </div>
               <div class="text-xs font-semibold" style="margin-bottom:4px;">Top Alternatives:</div>
               ${d.alternatives.slice(0, 3).map((a) => `<div class="text-xs" style="padding:3px 0;border-bottom:1px solid #f1f5f9;">${esc(a.name)} · <strong style="color:#059669;">${a.match_score}%</strong> (${a.distance_km} km)</div>`).join('') || '<div class="text-xs text-muted">None available</div>'}
@@ -421,14 +432,17 @@ window.LG_APP = (function () {
             <div class="topbar-left">
               <button class="btn btn-outline btn-sm mobile-menu-btn" onclick="window.LG_APP.toggleSidebar()">${LG_ICONS('menu', 16)}</button>
               <div>
+                <div class="text-xs text-muted" style="letter-spacing:0.04em;text-transform:uppercase;">${esc(currentItem.section)} / <span style="color:var(--accent);">${esc(currentItem.label)}</span></div>
                 <div class="topbar-title">${currentItem.label}</div>
-                <div class="topbar-sub">${roleTitle} · LIFELINE GRAPH Business Continuity Network</div>
               </div>
             </div>
             <div class="topbar-right">
+              <form onsubmit="window.LG_APP.globalSearch(event)" style="display:flex;align-items:center;gap:6px;">
+                <input class="input" id="global-search-input" type="search" placeholder="Search supplier or material…" style="width:190px;padding:5px 10px;font-size:12px;" />
+              </form>
               <button class="btn btn-danger btn-sm" onclick="window.LG_APP.simulateFlagshipDisruption()">${LG_ICONS('zap', 14)} Simulate Failure</button>
               <button class="btn btn-outline btn-sm" onclick="window.LG_APP.navigate('ai_analyst')">${LG_ICONS('shield-check', 14)} AI Analyst</button>
-              <button class="btn btn-outline btn-sm" onclick="window.LG_APP.navigate('alternatives')">${LG_ICONS('sparkles', 14)} Find Alternative Suppliers</button>
+              <button class="btn btn-outline btn-sm" onclick="window.LG_APP.navigate('alternatives')">${LG_ICONS('sparkles', 14)} Alternatives</button>
             </div>
           </header>
           <div class="demo-banner">
@@ -1418,6 +1432,40 @@ window.LG_APP = (function () {
     } catch (e) { toast(e.message, 'error'); }
   }
 
+  async function globalSearch(ev) {
+    ev.preventDefault();
+    const q = (document.getElementById('global-search-input')?.value || '').trim();
+    if (!q) return;
+    state.supplierFilters.q = q;
+    await navigate('suppliers');
+  }
+
+  async function submitBlastRadius(ev) {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const body = {
+      scenario_type: fd.get('scenario_type') || 'single_supplier',
+      target_supplier_id: fd.get('target_supplier_id') || '',
+      target_supplier_ids: fd.get('target_supplier_ids')
+        ? String(fd.get('target_supplier_ids')).split(',').map((s) => s.trim()).filter(Boolean)
+        : (fd.get('target_supplier_id') ? [fd.get('target_supplier_id')] : []),
+      geo_country: fd.get('geo_country') || '',
+      target_material: fd.get('target_material') || '',
+      lead_time_threshold_days: Number(fd.get('lead_time_threshold_days') || 18),
+      severity_pct: Number(fd.get('severity_pct') || 100),
+      delay_days: Number(fd.get('delay_days') || 21),
+      save_run: true,
+    };
+    try {
+      const res = await LG_API.post('/api/blast-radius/simulate', body);
+      state.cache.blastRadius = res;
+      const sr = await LG_API.get('/api/simulations');
+      state.cache.simulations = sr.simulations || [];
+      toast(`Blast-Radius complete: ${res.state_counts.affected} affected, ${res.state_counts.investigate} to investigate.`, 'warning');
+      render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
   document.addEventListener('DOMContentLoaded', boot);
 
   return {
@@ -1439,6 +1487,7 @@ window.LG_APP = (function () {
     createPassport, openCreatePassportModal, submitCreatePassport, openUpdatePassportModal, submitUpdatePassport,
     openPublishCapacityModal, submitPublishCapacity, deleteCapacityOffer,
     openAddTaskModal, submitAddTask, updateTaskStatus, verifyEvidence,
+    globalSearch, submitBlastRadius,
     togglePwVisibility, submitForgotPassword, submitResetPassword, openAdminResetPwModal, submitAdminResetPw,
   };
 })();
